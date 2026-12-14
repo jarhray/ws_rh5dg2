@@ -2,10 +2,20 @@
 
 RH5DG2 灵巧手的 13 通道串口驱动，运行于 Ubuntu 22.04 / ROS 2 Humble。提供角度、速度、力、电流和模式控制，状态与触觉反馈，以及 Python 客户端。
 
+## 一键配置（新 Ubuntu 22.04 + ROS 2 Humble 机器）
+
+```bash
+git clone https://github.com/jarhray/ws_rh5dg2.git ~/ws_rh5dg2
+cd ~/ws_rh5dg2
+./scripts/setup_ubuntu22_humble.sh
+```
+
+脚本会自动安装 `colcon` / `rosdep` / `python3-pyqt5` / `xacro`、将当前用户加入 `dialout` 串口组、完成编译并运行离线虚拟串口集成测试。
+
 ## 构建和启动
 
 ```bash
-cd /home/jerry/dex_dlo/ws_rh5dg2
+cd ~/ws_rh5dg2
 ./scripts/build.sh
 source install/setup.bash
 ros2 launch rh5dg2_bringup hand.launch.py side:=left port:=/dev/ttyUSB0
@@ -22,6 +32,35 @@ ros2 launch rh5dg2_bringup dual.launch.py left_port:=/dev/ttyUSB0 right_port:=/d
 新机器先安装 Humble、colcon、rosdep，再运行 `rosdep install --from-paths src --ignore-src -r -y --rosdistro humble`。构建脚本使用系统 Python；运行建议使用未激活 Conda 的终端，不要混用原厂工作区。
 
 **本次更新需统一重建：** 删除了 `transport`、`hardware_profile`、`serial_read_mode`、`angle_limit_mode`、`angle_min_raw`、`angle_max_raw` 参数，以及 `HandState.hardware_profile` 字段和 `diagnostics` 话题。移除旧启动命令中的这些参数，重新构建、source，并重启驱动和全部客户端。reconnect 不会加载新代码或 YAML。
+
+## 触觉和接近觉可视化
+
+[`rh5dg2_visualization`](src/rh5dg2_visualization/README.md) 提供独立的 PyQt5 监控窗口，显示五指触觉、接近值、掌部三组触觉及历史曲线。它直接订阅已有的 `touch` / `state` 话题，不访问串口或发送控制命令；曲线由 Qt 绘制，不需要 pyqtgraph。
+
+首次加入该包后，安装依赖并重新构建：
+
+```bash
+cd ~/ws_rh5dg2
+rosdep install --from-paths src --ignore-src -r -y --rosdistro humble
+./scripts/build.sh
+source install/setup.bash
+```
+
+手已经启动时，另开终端并 source 工作区，然后运行：
+
+```bash
+ros2 launch rh5dg2_visualization touch.launch.py side:=left
+# 右手用 side:=right，双手用 side:=both
+```
+
+也可以随驱动一起打开窗口，双手只打开一个窗口：
+
+```bash
+ros2 launch rh5dg2_bringup hand.launch.py side:=left port:=/dev/ttyUSB0 visualize:=true
+ros2 launch rh5dg2_bringup dual.launch.py left_port:=/dev/ttyUSB0 right_port:=/dev/ttyUSB1 visualize:=true
+```
+
+无硬件时可运行 `ros2 launch rh5dg2_visualization touch.launch.py side:=both demo:=true` 查看示例数据。关闭窗口不会关闭已有驱动。窗口的掌部位置为暂定映射，可用位置选择控件对照实物调整；接近觉保留原始读数，不表示毫米距离。当前触觉采集默认约 1 Hz，窗口刷新率不代表硬件采样率；无新数据或反馈失效会显示过期/无效状态。
 
 ## 读取和控制
 
@@ -95,6 +134,17 @@ publisher.publish(message)
 
 默认逐寄存器读取：角度 5 Hz，力/电流各 2 Hz，触觉及温度/状态/错误码各 1 Hz；聚合状态发布 20 Hz。采集率受串口和设备响应限制，各通道有采集时间差。反馈保持原始值，不随目标限幅。
 
+## 实时调度
+
+ROS topic 回调只入队；独立 I/O 线程独占串口，`state` 定时发布和 `get_state` 查询复制缓存，不等待设备回复。ROS topic 连接应用与驱动，驱动到手的物理链路仍是串口。
+
+- 连续 `angle_set` / `command(kind=ANGLE)` 共用一个最新目标槽；尚未执行的旧目标被替换，不重放，也不产生执行 ACK。`command_result` 的成功只表示已完成对应写入校验，不能要求每个发布 ID 都有成功应答。其他命令和服务使用有界队列，满时明确拒绝。
+- 反馈逐个寄存器调度；13 路角度/状态和 34 个触觉寄存器只有整组完成后才发布。慢组允许被命令和关键反馈打断，超过 1 秒的未完成组会丢弃重采。采集时间戳是该组**首个寄存器读取时刻**；各通道不同时采样，也可能跨越一次目标更新。
+- 到期的角度/错误反馈优先，其他到期组按计划期限选择。连续角度命令之间默认至少安排 `feedback_words_per_command=4` 次可用反馈事务；无反馈到期时不人为等待。写指令不再强制重置角度采集周期，避免占尽带宽。配置频率是调度请求，超负荷时真实频率会降低。
+- `stop` 和软件禁用优先于尚未执行的队列工作，并取消此前排队的写入/使能；正在执行的单次事务或写入读回校验会先完成。ACK、精确读回、时间戳/使能检查、失效断开和禁止自动重试均保留。
+
+更新后必须停止旧驱动并重新启动；`reconnect` 不加载新二进制。先停止遥操作桥，再重启驱动和相应应用。RPC 返回缓存不表示新动作到位；到位判断需要有效反馈，并确认其采集时间晚于相应指令。调度改善不等于硬实时或串口带宽提升。
+
 ## 运行边界
 
 - 仅支持厂商串口协议，同一串口只能运行一个驱动。打不开设备时退出；超时或协议错误会断开、撤销使能并使缓存失效，不自动重连或重发。
@@ -114,4 +164,4 @@ publisher.publish(message)
 
 测试覆盖协议、限幅、客户端、启动配置及双手虚拟串口集成；不会打开物理串口。详见 [测试说明](tests/README.md)，历史材料见 [验证记录](tests/VALIDATION.md) 和 [串口核查记录](docs/serial_readback_20261013.md)。
 
-`src/` 下按接口（`rh5dg2_interfaces`）、驱动（`rh5dg2_driver`）、启动（`rh5dg2_bringup`）、客户端（`rh5dg2_py`）和参考模型（`rh5dg2_description`）组织。
+`src/` 下按接口（`rh5dg2_interfaces`）、驱动（`rh5dg2_driver`）、启动（`rh5dg2_bringup`）、客户端（`rh5dg2_py`）、参考模型（`rh5dg2_description`）和触觉可视化（`rh5dg2_visualization`）组织。

@@ -187,6 +187,11 @@ def main():
         # test_serial_ros has its own 60-second deadline and cleanup; this
         # outer deadline also protects against failures before its timer starts.
         run_check(serial, 75.0, children)
+        scheduling = Child('PTY scheduling checks', [
+            sys.executable, str(WORKSPACE / 'tests/test_serial_scheduling.py'),
+        ], environment, log_dir / 'scheduling_test.log')
+        children.append(scheduling)
+        run_check(scheduling, 30.0, children)
         success = True
     except KeyboardInterrupt:
         print('Integration interrupted; stopping child process groups.', file=sys.stderr, flush=True)

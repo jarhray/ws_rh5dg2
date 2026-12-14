@@ -31,6 +31,7 @@ READS = (
 CONTROL_READBACK = (
     ('angle_targets', 1080, 13), ('angles', 1136, 13), ('errors', 1178, 13),
 )
+SPEED_READBACK = (('speed_targets', 1108, 13),)
 
 
 def read_request(hand_id, address, words):
@@ -80,7 +81,8 @@ def transact(fd, hand_id, address, words, timeout):
             'frame_valid': False, 'error': 'No matching, checksummed response before deadline'}
 
 
-def run(port, baud, hand_id, timeout, single_registers=False, control_readback=False):
+def run(port, baud, hand_id, timeout, single_registers=False, control_readback=False,
+        speed_readback=False):
     speed = getattr(termios, 'B' + str(baud), None)
     if speed is None:
         raise ValueError('Unsupported baud rate')
@@ -109,8 +111,8 @@ def run(port, baud, hand_id, timeout, single_registers=False, control_readback=F
             if select.select([fd], [], [], min(quiet_end, hard_end) - now)[0]:
                 os.read(fd, 512)
                 quiet_end = time.monotonic() + timeout
-        reads = CONTROL_READBACK if control_readback else READS
-        if single_registers or control_readback:
+        reads = SPEED_READBACK if speed_readback else CONTROL_READBACK if control_readback else READS
+        if single_registers or control_readback or speed_readback:
             reads = tuple((f'{name}[{index}]', address + index, 1)
                           for name, address, words in reads
                           if name != 'angle_first' for index in range(words))
@@ -137,14 +139,17 @@ def main():
     parser.add_argument('--timeout', type=float, default=0.25)
     parser.add_argument('--single-registers', action='store_true',
                         help='read each word separately to diagnose multi-register compatibility')
-    parser.add_argument('--control-readback', action='store_true',
+    readback = parser.add_mutually_exclusive_group()
+    readback.add_argument('--control-readback', action='store_true',
                         help='read all angle targets, actual angles and errors, one register at a time; no writes')
+    readback.add_argument('--speed-readback', action='store_true',
+                         help='read all 13 speed registers separately; no writes')
     args = parser.parse_args()
     if not 1 <= args.hand_id <= 254 or not 0.01 <= args.timeout <= 2:
         parser.error('hand-id must be 1..254 and timeout 0.01..2 seconds')
     try:
         return run(args.port, args.baud, args.hand_id, args.timeout,
-                   args.single_registers, args.control_readback)
+                   args.single_registers, args.control_readback, args.speed_readback)
     except (OSError, ValueError, RuntimeError, termios.error) as error:
         print('Read-only probe failed: ' + str(error), file=sys.stderr)
         return 1

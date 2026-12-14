@@ -31,7 +31,8 @@ PYTHONNOUSERSITE=1 /usr/bin/python3 tests/run_integration.py
 - 仅提供 topic 订阅者、不提供任何服务时，示例仍只发布一次；目标不可达也不等待、不重试、不写急停。
 - 连续启动 topic 示例进程，确认限幅后的目标到达串口；测试限位从当前配置读取。
 - launch 继承 YAML 配置、显式参数覆盖、两侧串口路径/别名重复检查。
+- 独立 `test_serial_scheduling.py` 使用延迟应答的内部 PTY：验证串口阻塞时状态/查询仍响应、最新目标合并、触觉读取可打断、ACK 读回完整、持续目标下反馈进展、停止取消旧队列、执行时重验时间戳、半途读取失败不发布半组数据。
 
-集成测试结束或失败会清理子进程及串口。日志保存在 `log/integration/<run>/serial_test.log`，失败时包含驱动输出。ROS 集成需要本机 DDS 通信权限。
+集成测试结束或失败会清理子进程及串口。日志保存在 `log/integration/<run>/serial_test.log` 和 `scheduling_test.log`，失败时包含驱动输出。调度日志中的耗时是模拟 PTY 条件下的测量，不是真机端到端延迟。ROS 集成需要本机 DDS 通信权限。
 
 这些测试不验证真实机械端点、力/速度标定或设备延迟。历史测试与实机记录见 [VALIDATION.md](VALIDATION.md)。

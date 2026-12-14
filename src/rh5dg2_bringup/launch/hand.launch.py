@@ -28,15 +28,28 @@ def _launch_hand(context):
                 raise RuntimeError(f'{name} must be true or false')
             value = value == 'true'
         overrides[name] = value
-    return [Node(
+    actions = [Node(
         package='rh5dg2_driver', executable='hand_node', name='driver',
         namespace=f'/inspire/{side}', output='screen',
         parameters=[params_file, overrides],
     )]
+    visualize = LaunchConfiguration('visualize').perform(context)
+    if visualize not in ('true', 'false'):
+        raise RuntimeError('visualize must be true or false')
+    if visualize == 'true':
+        actions.append(Node(
+            package='rh5dg2_visualization', executable='touch_viewer',
+            arguments=['--side', side], output='screen',
+        ))
+    return actions
 
 
 def generate_launch_description():
-    arguments = [DeclareLaunchArgument('side', default_value='left', choices=['left', 'right'])]
+    arguments = [
+        DeclareLaunchArgument('side', default_value='left', choices=['left', 'right']),
+        DeclareLaunchArgument('visualize', default_value='false', choices=['true', 'false'],
+                              description='Open the read-only touch viewer'),
+    ]
     for name in ('port', 'baudrate', 'hand_id'):
         arguments.append(DeclareLaunchArgument(
             name, default_value='', description='Empty uses the selected side YAML'))

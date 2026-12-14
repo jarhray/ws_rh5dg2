@@ -9,9 +9,29 @@ ros2 launch rh5dg2_bringup dual.launch.py left_port:=/dev/ttyUSB0 right_port:=/d
 
 单手选择 `left` 或 `right`，命名空间为 `/inspire/left`、`/inspire/right`。双手必须使用两个不同串口；launch 会检查实际路径，防止两个别名指向同一端口。驱动也会独占打开串口。
 
+## 触觉和接近觉窗口
+
+增加 `visualize:=true` 可在驱动旁启动只读监控窗口：
+
+```bash
+ros2 launch rh5dg2_bringup hand.launch.py side:=left port:=/dev/ttyUSB0 visualize:=true
+ros2 launch rh5dg2_bringup dual.launch.py left_port:=/dev/ttyUSB0 right_port:=/dev/ttyUSB1 visualize:=true
+```
+
+双手模式只打开一个双手窗口。`visualize` 默认 `false`，关闭时不会创建可视化进程。窗口是独立进程，关闭窗口不会停止驱动。
+
+驱动已经运行时，可在另一个已 source 工作区的终端单独打开窗口；这条命令不启动第二个驱动：
+
+```bash
+ros2 launch rh5dg2_visualization touch.launch.py side:=left
+# side:=right 或 side:=both
+```
+
+离线预览使用 `ros2 launch rh5dg2_visualization touch.launch.py side:=both demo:=true`，只生成窗口内的示例数据，不连接硬件。窗口用 PyQt5 绘制手形、数值和历史曲线，不需要 pyqtgraph。详细的暂定位置映射及核对方法见 [可视化包说明](../rh5dg2_visualization/README.md)。
+
 ## 参数
 
-单手 launch 暴露 `side`、`port`、`baudrate`、`hand_id`、`enable_write`、`publish_joint_states`、`joint_mapping_confirmed`。除 `side` 默认 `left` 外，参数默认留空，沿用该手 YAML；显式传值才覆盖 YAML。
+单手 launch 暴露 `side`、`port`、`baudrate`、`hand_id`、`enable_write`、`publish_joint_states`、`joint_mapping_confirmed`、`visualize`。`side` 默认 `left`，`visualize` 默认 `false`；其他参数默认留空，沿用该手 YAML，显式传值才覆盖 YAML。
 
 双手使用 `left_port` / `right_port`、`left_hand_id` / `right_hand_id`；`baudrate` 和三个布尔参数是两只手共用的覆盖值。要分别设置，直接修改各自 YAML。
 
@@ -29,6 +49,7 @@ ros2 launch rh5dg2_bringup dual.launch.py left_port:=/dev/ttyUSB0 right_port:=/d
 | `touch_rate` | 1 Hz；可设 0 关闭 |
 | `slow_rate` | 温度、状态和错误码各 1 Hz |
 | `state_rate` | 聚合状态发布 20 Hz，不代表采样率 |
+| `feedback_words_per_command` | 默认 4，范围 1–34；连续角度写入间最少安排的可用反馈事务数，关键角度/错误反馈另有优先权 |
 | `publish_joint_states` / `joint_mapping_confirmed` | 均默认 `false`；开启前核对机械映射 |
 | `joint_zero_raw` / `joint_direction` | 可选的 13 项零点/方向数组，用于弧度换算 |
 
@@ -39,10 +60,19 @@ ros2 launch rh5dg2_bringup dual.launch.py left_port:=/dev/ttyUSB0 right_port:=/d
 | 配置 | 左手 | 右手 |
 | --- | --- | --- |
 | `angle_write_ack`，整组角度 | 32 | 1 |
+| `speed_write_ack`，整组速度 | 32（2026-11-17 回复记录；必须读回一致） | 1（默认） |
 | `single_angle_write_ack`，单通道角度 | 2 | 1 |
 | `stop_write_ack`，停止标志 | 2 | 1 |
 
-非标准 ACK 需要读回目标或标志并精确匹配。停止 ACK 仅作用于 `1301=0/1`，清错和其他设置仍要求 ACK=1。
+非标准 ACK 需要读回目标或标志并精确匹配。速度 ACK 仅作用于从 `1108` 开始的完整 13 通道写入，随后强制逐寄存器读回 13 项；任意不匹配、超时或错误回复均断开，不重试写入。停止 ACK 仅作用于 `1301=0/1`，清错和其他设置仍要求 ACK=1。`0x20` 是观测到的设备回复，不作为通用成功码。
+
+遇到速度写入结果不确定时，先退出占用串口的驱动，再只读检查当前寄存器：
+
+```bash
+python3 scripts/probe_serial.py --port /dev/ttyUSB0 --speed-readback
+```
+
+输出 `speed_targets[0]` 至 `[12]`，每项必须 `frame_valid: true`，`values` 为该通道原始速度。该命令不写角度、速度或使能；断开重启不会自动恢复先前速度。
 
 两侧使能/禁用都只改变软件接收命令的开关，不写设备寄存器。`clear_stop_on_enable` 参数已移除；只有显式 `stop` / `clear_stop` 服务会写急停寄存器 `1301`。`clear_stop` 核对 ACK 和零值读回，随后仍需使能并发送新目标。默认启动在首次有效反馈后开放命令接收；显式重连后保持禁用，不重发旧目标；驱动退出也不发送急停。
 

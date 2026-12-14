@@ -53,7 +53,7 @@ def require(condition, message):
 class PseudoHand:
     """A strict RS485 peer; a lost ACK still applies the target to the device."""
 
-    def __init__(self, angle_ack=1, stop_ack=1, single_angle_ack=1):
+    def __init__(self, angle_ack=1, stop_ack=1, single_angle_ack=1, speed_ack=1):
         self.master, self.slave = pty.openpty()
         self.port = os.ttyname(self.slave)
         require(self.port.startswith('/dev/pts/') and self.port[9:].isdigit(),
@@ -68,6 +68,7 @@ class PseudoHand:
         self.angle_ack = angle_ack
         self.stop_ack = stop_ack
         self.single_angle_ack = single_angle_ack
+        self.speed_ack = speed_ack
         self.ignore_stop_clear = False
         self.angle_lower_limits = {}
         self.registers = {}
@@ -175,6 +176,7 @@ class PseudoHand:
                     self.drop_next_angle_ack = False
                 payload = bytes([self.single_angle_ack if is_angle and len(values) == 1 else
                                  self.angle_ack if is_angle else
+                                 self.speed_ack if address == 1108 else
                                  self.stop_ack if address == 1301 else 1])
         if not should_drop:
             self._reply(device_id, command, address, payload)
@@ -487,6 +489,25 @@ def check_control_readback(peer):
     print('PASS control-readback reads 39 target/actual/error registers with zero writes', flush=True)
 
 
+def check_speed_readback(peer):
+    script = Path(__file__).resolve().parents[1] / 'scripts/probe_serial.py'
+    before = len(peer.snapshot())
+    result = subprocess.run(
+        ['/usr/bin/python3', str(script), '--port', peer.port,
+         '--speed-readback', '--timeout', '0.1'],
+        capture_output=True, text=True, timeout=5)
+    require(result.returncode == 0, 'Speed probe failed: ' + result.stderr)
+    rows = [json.loads(line) for line in result.stdout.splitlines()]
+    require([row['address'] for row in rows] == list(range(1108, 1121)),
+            'Speed probe omitted or added registers')
+    require(all(row['words'] == 1 and row['frame_valid'] and row['values'] == [0] for row in rows),
+            'Speed probe readback differs from simulator')
+    requests = peer.snapshot()[before:]
+    require(len(requests) == 13 and all(frame['command'] == 0x11 for frame in requests),
+            'Speed probe sent a write or repeated a request')
+    print('PASS speed-readback reads 13 speed registers with zero writes', flush=True)
+
+
 def run_demo(namespace, values):
     # Run the real entry point in a new process, with test targets instead of
     # the user's editable example values. No driver RPCs are exposed to it here.
@@ -575,7 +596,7 @@ def main():
     executable = Path(get_package_prefix('rh5dg2_driver')) / 'lib/rh5dg2_driver/hand_node'
     require(executable.is_file(), 'Build and source this workspace before running this test')
     os.environ['ROS_LOCALHOST_ONLY'] = '1'
-    peer = PseudoHand(angle_ack=32, stop_ack=2, single_angle_ack=2)
+    peer = PseudoHand(angle_ack=32, stop_ack=2, single_angle_ack=2, speed_ack=32)
     right_peer = PseudoHand()
     children = []
     harness = None
@@ -594,6 +615,7 @@ def main():
             peer.start()
             right_peer.start()
             check_control_readback(peer)
+            check_speed_readback(peer)
             environment = dict(os.environ, ROS_LOG_DIR=temporary)
             # No transport parameter here: default startup must use real serial
             # and fail clearly if its configured path does not exist.
@@ -617,6 +639,11 @@ def main():
                         and 'Cannot connect' not in result.stdout,
                         'Invalid configuration did not fail before opening port: ' + result.stdout)
             print('PASS invalid configuration fails before serial open', flush=True)
+            # DDS/node initialization can hold the GIL and starve the Python
+            # serial peers. Complete it before drivers begin timed polling.
+            rclpy.init(args=[])
+            initialized = True
+            harness = RosHarness(peer, None)
             for side, device, namespace in [('left', peer, NAMESPACE),
                                             ('right', right_peer, RIGHT_NAMESPACE)]:
                 command = [str(executable), '--ros-args', '-r', '__ns:=' + namespace,
@@ -624,6 +651,7 @@ def main():
                            '-p', 'angle_write_ack:=' + str(device.angle_ack),
                            '-p', 'stop_write_ack:=' + str(device.stop_ack),
                            '-p', 'single_angle_write_ack:=' + str(device.single_angle_ack),
+                           '-p', 'speed_write_ack:=' + str(device.speed_ack),
                            '-p', 'serial_timeout_ms:=120']
                 if side == 'left':
                     command += ['-p', 'enable_write:=false']
@@ -632,9 +660,7 @@ def main():
                 with log_path.open('w') as log:
                     children.append(subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
                                                      env=environment, start_new_session=True))
-            rclpy.init(args=[])
-            initialized = True
-            harness = RosHarness(peer, children[0])
+            harness.child = children[0]
             harness.wait_fresh()
             result = subprocess.run([str(executable), '--ros-args', '-p', 'port:=' + peer.port],
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

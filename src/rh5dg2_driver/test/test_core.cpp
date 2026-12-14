@@ -114,10 +114,11 @@ void check_read_request(const Bytes& bytes, uint16_t address, size_t byte_count)
 
 void scenario(const std::function<void(int)>& peer,
               const std::function<void(rh5dg2::SerialDevice&)>& exercise, int timeout_ms = 150,
-              bool single_reads = false, int angle_ack = 1, int stop_ack = 1, int single_angle_ack = 1) {
+              bool single_reads = false, int angle_ack = 1, int stop_ack = 1,
+              int single_angle_ack = 1, int speed_ack = 1) {
   Pty pty;
   rh5dg2::SerialDevice device({pty.path, 115200, 1, timeout_ms,
-                               single_reads, angle_ack, stop_ack, single_angle_ack});
+                               single_reads, angle_ack, stop_ack, single_angle_ack, speed_ack});
   require(!device.connected(), "Construction must not connect automatically");
   device.connect();
   std::exception_ptr peer_error;
@@ -394,6 +395,57 @@ void test_device_specific_angle_ack() {
   }, 70, true, 32);
 }
 
+void test_device_specific_speed_ack() {
+  const std::vector<int16_t> speeds{1000,1001,1002,1003,1004,1005,1006,
+                                    1007,1008,1009,1010,1011,1012};
+  for (const auto mode : {0, 1, 2, 3, 4}) { // match, mismatch, timeout, wrong ACK, bad checksum
+    scenario([&](int master) {
+      const auto write = request(master);
+      require(write.size() == 34 && write[4] == 0x12 && write[5] == 0x54 && write[6] == 4,
+              "Expected one complete speed write");
+      // User's captured physical reply, 2026-11-17. It is not by itself success.
+      auto ack = Bytes{0x90,0xeb,0x01,0x04,0x12,0x54,0x04,0x20,0x8f};
+      if (mode == 3) ack = reply(1, 0x12, 1108, {33});
+      if (mode == 4) ack.back() ^= 1;
+      send(master, ack);
+      if (mode >= 3) return;
+      for (size_t i = 0; i < speeds.size(); ++i) {
+        check_read_request(request(master), static_cast<uint16_t>(1108+i), 2);
+        if (mode == 2 && i == 12) return;
+        const auto value = static_cast<int16_t>(speeds[i] + (mode == 1 && i == 12 ? 1 : 0));
+        send(master, reply(1, 0x11, static_cast<uint16_t>(1108+i), words({value})));
+      }
+    }, [&](rh5dg2::SerialDevice& device) {
+      if (mode == 0) {
+        device.write_register(1108, speeds);
+        require(device.connected(), "Verified speed write disconnected");
+      } else {
+        must_throw([&] { device.write_register(1108, speeds); }, "Unverified speed write accepted");
+        require(!device.connected(), "Unverified speed write left connection open");
+        must_throw([&] { device.write_register(1108, speeds); }, "Uncertain speed write allowed retry");
+      }
+    }, 70, false, 1, 1, 1, 32);
+  }
+  // Opt-in is restricted to the complete speed bank. Other settings and
+  // partial/offset speed writes continue to require their own ACK policy.
+  for (const auto address : {1080, 1094, 1108, 1109, 1220, 1301}) {
+    const size_t count = address == 1108 || address == 1301 ? 1 : 13;
+    scenario([&](int master) {
+      request(master);
+      send(master, reply(1, 0x12, address, {32}));
+    }, [&](rh5dg2::SerialDevice& device) {
+      must_throw([&] { device.write_register(address, std::vector<int16_t>(count, 1)); },
+                 "Speed ACK policy leaked outside the complete speed bank");
+    }, 70, false, 1, 1, 1, 32);
+  }
+  scenario([](int master) {
+    request(master);
+    send(master, reply(1, 0x12, 1108, {32}));
+  }, [&](rh5dg2::SerialDevice& device) {
+    must_throw([&] { device.write_register(1108, speeds); }, "Unconfigured speed ACK accepted");
+  });
+}
+
 void test_exclusive_and_reconnect() {
   Pty pty;
   rh5dg2::SerialDevice owner({pty.path, 115200, 1, 30});
@@ -513,6 +565,8 @@ void test_invalid_arguments() {
                "Invalid stop ACK accepted");
     must_throw([&] { rh5dg2::SerialDevice({"/not-opened", 115200, 1, 100, false, 1, 1, ack}); },
                "Invalid single angle ACK accepted");
+    must_throw([&] { rh5dg2::SerialDevice({"/not-opened", 115200, 1, 100, false, 1, 1, 1, ack}); },
+               "Invalid speed ACK accepted");
   }
   Pty pty;
   rh5dg2::SerialDevice device({pty.path, 115200, 1, 100});
@@ -532,6 +586,7 @@ int main() {
     {"24-bit touch", test_touch}, {"short touch rejected", test_short_touch_rejected},
     {"write ACK validation", test_write_ack}, {"device-specific angle ACK with readback", test_device_specific_angle_ack},
     {"device-specific stop ACK with readback", test_device_specific_stop_ack},
+    {"device-specific speed ACK with readback", test_device_specific_speed_ack},
     {"single-angle ACK scope and readback", test_single_angle_ack},
     {"timeout and no retry", test_write_timeout_and_no_retry},
     {"exclusive port and reconnect", test_exclusive_and_reconnect},

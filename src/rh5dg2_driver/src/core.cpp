@@ -92,6 +92,16 @@ speed_t baud_constant(int baudrate) {
 
 }  // namespace
 
+TouchData decode_touch_registers(const std::vector<int16_t>& words) {
+  if (words.size() != 34) throw std::invalid_argument("Touch sweep requires 34 registers");
+  std::vector<uint8_t> bytes;
+  for (const auto word : words) {
+    bytes.push_back(static_cast<uint16_t>(word) & 0xff);
+    bytes.push_back(static_cast<uint16_t>(word) >> 8);
+  }
+  return decode_touch(bytes);
+}
+
 SerialDevice::SerialDevice(SerialConfig config)
     : config_(std::move(config)), speed_(baud_constant(config_.baudrate)), timeout_(config_.timeout_ms) {
   if (config_.port.empty()) throw std::invalid_argument("Serial port is empty");
@@ -100,7 +110,8 @@ SerialDevice::SerialDevice(SerialConfig config)
     throw std::invalid_argument("hand_id must be 1..254 (no broadcast)");
   if (config_.timeout_ms < 1 || config_.timeout_ms > 60000)
     throw std::invalid_argument("timeout_ms must be 1..60000");
-  for (const int ack : {config_.angle_write_ack, config_.stop_write_ack, config_.single_angle_write_ack})
+  for (const int ack : {config_.angle_write_ack, config_.stop_write_ack,
+                        config_.single_angle_write_ack, config_.speed_write_ack})
     if (ack < 0 || ack > 255) throw std::invalid_argument("Write ACK must be a byte in 0..255");
 }
 
@@ -180,6 +191,16 @@ void SerialDevice::write_register(uint16_t address, const std::vector<int16_t>& 
             std::to_string(angle_ack) + "; address=" + std::to_string(address) +
             "; expected=[" + hex_bytes(payload) +
             "]; readback=[" + hex_bytes(actual) + "]; write outcome requires inspection");
+    }
+    if (address == 1108 && values.size() == 13 && config_.speed_write_ack != 1) {
+      // The observed 0x20 reply alone does not prove success. Verify every
+      // speed register with separate reads; never retry an uncertain write.
+      const auto actual = read_bytes(address, values.size(), true);
+      if (actual != payload)
+        throw std::runtime_error("Speed target readback mismatch after configured ACK=" +
+            std::to_string(config_.speed_write_ack) + "; address=" + std::to_string(address) +
+            "; expected=[" + hex_bytes(payload) + "]; readback=[" + hex_bytes(actual) +
+            "]; write outcome requires inspection");
     }
     if (address == 1301 && values.size() == 1 && (values[0] == 0 || values[0] == 1) &&
         (config_.stop_write_ack != 1 || values[0] == 0)) {
@@ -317,6 +338,7 @@ Bytes SerialDevice::transact(uint8_t command, uint16_t address, const Bytes& dat
         if (checksum(incoming, i + 2, i + frame_size - 1) != incoming[i + frame_size - 1]) continue;
         uint8_t expected_ack = 1;
         if (address == 1080 && data.size() == 26) expected_ack = config_.angle_write_ack;
+        if (address == 1108 && data.size() == 26) expected_ack = config_.speed_write_ack;
         if (single_angle_word(address, data.size() / 2)) expected_ack = config_.single_angle_write_ack;
         if (address == 1301 && data.size() == 2 && data[0] <= 1 && data[1] == 0)
           expected_ack = config_.stop_write_ack;

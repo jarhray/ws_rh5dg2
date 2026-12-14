@@ -18,8 +18,13 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace rh5dg2 {
@@ -48,8 +53,10 @@ class HandNode : public rclcpp::Node {
     serial.angle_write_ack = integer_parameter("angle_write_ack", 1, 0, 255);
     serial.stop_write_ack = integer_parameter("stop_write_ack", 1, 0, 255);
     serial.single_angle_write_ack = integer_parameter("single_angle_write_ack", 1, 0, 255);
+    serial.speed_write_ack = integer_parameter("speed_write_ack", 1, 0, 255);
     startup_enable_ = parameter<bool>("enable_write", true);
     command_max_age_ = parameter<double>("command_max_age_sec", 0.5);
+    feedback_words_per_command_ = integer_parameter("feedback_words_per_command", 4, 1, 34);
     if (!std::isfinite(command_max_age_) || command_max_age_ <= 0)
       throw std::invalid_argument("command_max_age_sec must be positive and finite");
     const double slow = rate("slow_rate", 1.0);
@@ -76,43 +83,143 @@ class HandNode : public rclcpp::Node {
     for (size_t i = 0; i < feedback_topics.size(); ++i)
       feedback_pubs_[i] = create_publisher<Feedback>(feedback_topics[i], rclcpp::QoS(1).transient_local());
     command_sub_ = create_subscription<Command>("command", rclcpp::QoS(1),
-        [this](Command::ConstSharedPtr msg) { topic_command(msg->kind, *msg); });
+        [this](Command::ConstSharedPtr msg) { queue_command(msg->kind, *msg); });
     const std::array<const char *, 5> command_topics{
         "angle_set", "speed_set", "force_set", "current_limit_set", "mode_set"};
     for (size_t i = 0; i < command_topics.size(); ++i)
       joint_command_subs_[i] = create_subscription<JointCommand>(command_topics[i], rclcpp::QoS(1),
-          [this, i](JointCommand::ConstSharedPtr msg) { topic_command(static_cast<uint8_t>(i), *msg); });
-    set_srv_ = create_service<SetValues>("set_values", [this](
-        SetValues::Request::SharedPtr req, SetValues::Response::SharedPtr res) {
-      *res = execute(req->kind, req->values);
+          [this, i](JointCommand::ConstSharedPtr msg) { queue_command(static_cast<uint8_t>(i), *msg); });
+    set_srv_ = io_service<SetValues>("set_values", [this](const auto &req, auto &res) {
+      res = execute(req.kind, req.values);
     });
     get_srv_ = create_service<GetState>("get_state", [this](
         GetState::Request::SharedPtr, GetState::Response::SharedPtr res) {
-      res->state = snapshot();
+      res->state = cached_snapshot();
       res->success = !res->state.stale;
       res->message = res->state.status;
     });
-    enable_srv_ = create_service<SetEnabled>("set_enabled", [this](
-        SetEnabled::Request::SharedPtr req, SetEnabled::Response::SharedPtr res) {
-      res->success = set_enabled(req->enabled, res->message);
+    enable_srv_ = io_service<SetEnabled>("set_enabled", [this](const auto &req, auto &res) {
+      res.success = set_enabled(req.enabled, res.message);
+    }, [](const auto &req) { return !req.enabled; });
+    stop_srv_ = io_service<Trigger>("stop", [this](const auto &, auto &res) {
+      res.success = set_stop(true, res.message);
+    }, [](const auto &) { return true; });
+    clear_stop_srv_ = io_service<Trigger>("clear_stop", [this](const auto &, auto &res) {
+      res.success = set_stop(false, res.message);
     });
-    stop_srv_ = create_service<Trigger>("stop", [this](
-        Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) { res->success = set_stop(true, res->message); });
-    clear_stop_srv_ = create_service<Trigger>("clear_stop", [this](
-        Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) { res->success = set_stop(false, res->message); });
-    clear_srv_ = create_service<Trigger>("clear_errors", [this](
-        Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) { *res = clear_errors(); });
-    reconnect_srv_ = create_service<Trigger>("reconnect", [this](
-        Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) { *res = reconnect(); });
+    clear_srv_ = io_service<Trigger>("clear_errors", [this](const auto &, auto &res) { res = clear_errors(); });
+    reconnect_srv_ = io_service<Trigger>("reconnect", [this](const auto &, auto &res) { res = reconnect(); });
     publish_all_feedback();
-    poll_timer_ = create_wall_timer(std::chrono::milliseconds(1), [this] { poll_one(); });
+    cache_state();
     state_timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / state_rate), [this] { publish_state(); });
     RCLCPP_INFO(get_logger(), "%s hand on %s, ID %d; command input %s",
                 side.c_str(), serial.port.c_str(), serial.hand_id,
                 startup_enable_ ? "opens after initial feedback" : "disabled");
+    worker_ = std::thread([this] {
+      try { io_loop(); }
+      catch (const std::exception &e) {
+        device_->disconnect();
+        if (rclcpp::ok()) RCLCPP_ERROR(get_logger(), "Serial worker stopped: %s", e.what());
+      }
+    });
+  }
+
+  ~HandNode() override {
+    stopping_ = true;
+    wake_.notify_all();
+    if (worker_.joinable()) worker_.join();
+    // Shutdown never sends a target, replays queued work, or writes emergency stop.
   }
 
  private:
+  struct Job {
+    std::function<void(bool)> run;
+    uint64_t epoch;
+  };
+  // Only this worker touches driver state and the serial device. ROS callbacks
+  // enqueue bounded work or copy a snapshot; they never wait for serial I/O.
+  template<typename Service, typename Operation>
+  typename rclcpp::Service<Service>::SharedPtr io_service(
+      const std::string &name, Operation operation,
+      std::function<bool(const typename Service::Request &)> urgent = {}) {
+    return create_service<Service>(name, [this, operation, urgent](
+        std::shared_ptr<rclcpp::Service<Service>> service,
+        std::shared_ptr<rmw_request_id_t> header,
+        std::shared_ptr<typename Service::Request> request) {
+      auto run = [this, service, header, request, operation](bool cancelled) {
+        typename Service::Response response;
+        if (cancelled) response.message = "Queue full or cancelled by stop/disable; not executed";
+        else { operation(*request, response); cache_state(); }
+        if (rclcpp::ok()) service->send_response(*header, response);
+      };
+      if (!enqueue(run, urgent && urgent(*request))) run(true);
+    });
+  }
+  bool enqueue(std::function<void(bool)> run, bool urgent = false) {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    auto &queue = urgent ? urgent_jobs_ : jobs_;
+    if (stopping_ || queue.size() >= 32) return false;
+    if (urgent) { ++command_epoch_; latest_angle_ = nullptr; }
+    queue.push_back({std::move(run), command_epoch_});
+    wake_.notify_one();
+    return true;
+  }
+  template<typename Message> void queue_command(uint8_t kind, const Message &message) {
+    auto run = [this, kind, message](bool cancelled) {
+      if (!cancelled) topic_command(kind, message);  // Timestamp checked at execution, not receipt.
+      else {
+        Result response;
+        response.header.stamp = now(); response.command_id = message.command_id;
+        response.message = "Queue full or cancelled by stop/disable; not executed";
+        result_pub_->publish(response);
+      }
+    };
+    if (kind == 0) {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      latest_angle_ = std::move(run);  // Like QoS depth=1: superseded targets have no execution ACK.
+      angle_epoch_ = command_epoch_;
+      wake_.notify_one();
+    } else if (!enqueue(run)) run(true);
+  }
+  void io_loop() {
+    unsigned feedback_budget = 0;
+    while (!stopping_ && rclcpp::ok()) {
+      Job job;
+      bool have_job = false, cancelled = false;
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (!urgent_jobs_.empty()) {
+          job = std::move(urgent_jobs_.front()); urgent_jobs_.pop_front(); have_job = true;
+        } else if (!jobs_.empty()) {
+          job = std::move(jobs_.front()); jobs_.pop_front(); have_job = true;
+          cancelled = job.epoch != command_epoch_;
+        } else if (latest_angle_ && feedback_budget == 0 && !required_feedback_due()) {
+          job = {std::move(latest_angle_), angle_epoch_}; latest_angle_ = nullptr; have_job = true;
+          cancelled = job.epoch != command_epoch_;
+        }
+      }
+      if (have_job) {
+        try { job.run(cancelled); }
+        catch (const std::exception &e) { fault(e.what()); }
+        feedback_budget = feedback_words_per_command_;
+      }
+      if (stopping_ || !rclcpp::ok()) break;
+      const bool polled = poll_one();
+      if (!polled) feedback_budget = 0;
+      else if (feedback_budget) --feedback_budget;
+      if (!ready()) enabled_ = false;
+      for (size_t i = 0; i < feedback_pubs_.size(); ++i)
+        if (samples_[i].published_valid != fresh(i)) publish_feedback(i);
+      if (touch_.valid && !fresh(6)) { touch_.valid = false; touch_pub_->publish(touch_); }
+      cache_state();
+      if (!polled && !have_job) {
+        std::unique_lock<std::mutex> lock(queue_mutex_);
+        wake_.wait_for(lock, std::chrono::milliseconds(1), [this] {
+          return stopping_ || !jobs_.empty() || !urgent_jobs_.empty() || latest_angle_;
+        });
+      }
+    }
+  }
   template<typename T> T parameter(const std::string &name, const T &value) {
     rcl_interfaces::msg::ParameterDescriptor descriptor;
     descriptor.read_only = true;
@@ -149,6 +256,13 @@ class HandNode : public rclcpp::Node {
         std::chrono::duration<double>(Steady::now() - samples_[i].at).count() <= 3.0 / rates_[i] + 0.2;
   }
   bool ready() const { return fresh(0) && fresh(5); }
+  bool required_feedback_due() const {
+    // New commands must not consume the bandwidth needed to keep their own
+    // angle/error prerequisites current. Disabled/faulted commands still get
+    // an immediate rejection instead of waiting for unavailable feedback.
+    return enabled_ && device_->connected() &&
+        (Steady::now() >= samples_[0].due || Steady::now() >= samples_[5].due);
+  }
   bool no_errors() const {
     return std::all_of(state_.error_code.begin(), state_.error_code.end(), [](int16_t x) { return x == 0; });
   }
@@ -169,7 +283,32 @@ class HandNode : public rclcpp::Node {
     else state_.status = enabled_ ? "Commands enabled" : "Commands disabled";
     return state_;
   }
+  void cache_state() {
+    const auto state = snapshot();
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    cached_state_ = state;
+    cached_samples_ = samples_;
+  }
+  State cached_snapshot() {
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    auto state = cached_state_;
+    state.sequence = sequence_;
+    state.header.stamp = now();
+    state.connected = device_->connected();
+    const std::array<bool *, 6> valid{&state.angle_valid, &state.force_valid, &state.current_valid,
+        &state.temperature_valid, &state.motor_status_valid, &state.error_valid};
+    for (size_t i = 0; i < valid.size(); ++i)
+      *valid[i] = state.connected && cached_samples_[i].acquired && rates_[i] > 0 &&
+          std::chrono::duration<double>(Steady::now() - cached_samples_[i].at).count() <= 3.0 / rates_[i] + 0.2;
+    state.stale = !state.angle_valid || !state.error_valid;
+    if (state.stale) {
+      state.enabled = false;
+      if (state.connected) state.status = "Waiting for fresh angle and error feedback";
+    }
+    return state;
+  }
   void invalidate_feedback() {
+    for (auto &sweep : sweeps_) sweep.values.clear();
     for (auto &sample : samples_) sample.acquired = false;
     touch_.valid = false;
     touch_pub_->publish(touch_);
@@ -211,6 +350,7 @@ class HandNode : public rclcpp::Node {
     Trigger::Response response;
     try {
       device_->write_register(1003, {1});
+      sweeps_[5].values.clear();  // Do not finish a sweep containing pre-clear error codes.
       samples_[5].acquired = false;
       samples_[5].due = Steady::now();
       publish_feedback(5);
@@ -271,7 +411,8 @@ class HandNode : public rclcpp::Node {
       response.clamped = command.clamped;
       const bool clamped = std::any_of(command.clamped.begin(), command.clamped.end(), [](bool v) { return v; });
       response.message = clamped ? "Targets clamped to configured limits; write acknowledged" : "Command completed";
-      if (kind == 0) samples_[0].due = Steady::now();
+      // Feedback has its own cadence. Forcing another full sweep after every
+      // command would monopolize the bus and starve touch/error feedback.
     } catch (const std::invalid_argument &e) {
       response.message = e.what();
     } catch (const std::exception &e) {
@@ -300,40 +441,63 @@ class HandNode : public rclcpp::Node {
     }
     result_pub_->publish(response);
   }
-  void poll_one() {
-    if (!device_->connected()) return;
-    for (size_t scanned = 0; scanned < samples_.size(); ++scanned) {
-      const size_t i = cursor_++ % samples_.size();
-      auto &sample = samples_[i];
-      if (rates_[i] == 0 || Steady::now() < sample.due) continue;
-      try {
-        if (i == 6) poll_touch();
-        else {
-          static constexpr std::array<uint16_t, 6> addresses{1136,1150,1164,1206,1192,1178};
-          const auto values = device_->read_register(addresses[i], 13);
-          if (values.size() != 13 || is_placeholder_feedback(values) ||
-              (i == 0 && is_placeholder_angle_feedback(values)))
-            throw std::runtime_error("Invalid feedback at register " + std::to_string(addresses[i]));
-          std::copy(values.begin(), values.end(), feedback_values(i).begin());
-          feedback_stamp(i) = now();
-        }
-        sample.at = Steady::now();
-        sample.acquired = true;
-        sample.due = sample.at + std::chrono::duration_cast<Steady::duration>(std::chrono::duration<double>(1.0 / rates_[i]));
-        if (i < feedback_pubs_.size()) publish_feedback(i);
-        if (i == 0) publish_joint_sample();
-        if (i == 5 && !no_errors()) enabled_ = false;
-        if (startup_enable_ && ready()) {
-          std::string message;
-          if (!set_enabled(true, message)) RCLCPP_WARN(get_logger(), "Enable rejected: %s", message.c_str());
-        }
-      } catch (const std::exception &e) { fault(e.what()); }
-      return;  // One sample per callback; serial work stays on this executor thread.
+  bool poll_one() {
+    if (!device_->connected()) return false;
+    // A sweep is a sequential measurement, not simultaneous hardware sampling.
+    // Never publish an incomplete/overlong sweep as a new valid sample.
+    size_t i = samples_.size();
+    auto earliest = Steady::time_point::max();
+    for (size_t candidate = 0; candidate < samples_.size(); ++candidate) {
+      if (rates_[candidate] == 0 || Steady::now() < samples_[candidate].due) continue;
+      auto deadline = samples_[candidate].due + std::chrono::duration_cast<Steady::duration>(
+          std::chrono::duration<double>(1.0 / rates_[candidate]));
+      if ((candidate == 0 || candidate == 5) && (!samples_[candidate].acquired || enabled_))
+        deadline = Steady::time_point::min();
+      if (deadline < earliest) { earliest = deadline; i = candidate; }
     }
+    if (i == samples_.size()) return false;
+    auto &sweep = sweeps_[i];
+    // Slow groups can pause for commands or urgent feedback. Their timestamp
+    // remains the oldest read, and a one-second-old partial sweep is discarded.
+    if (!sweep.values.empty() && Steady::now()-sweep.started > std::chrono::seconds(1))
+      sweep.values.clear();
+    if (sweep.values.empty()) {
+      sweep.started = Steady::now();
+      sweep.stamp = now();
+    }
+    static constexpr std::array<uint16_t, 7> addresses{1136,1150,1164,1206,1192,1178,3000};
+    try {
+      const auto word = device_->read_register(addresses[i] + sweep.values.size(), 1);
+      sweep.values.push_back(word.at(0));
+      if (sweep.values.size() != (i == 6 ? 34u : 13u)) return true;
+      if (Steady::now() - sweep.started > std::chrono::seconds(1)) {
+        sweep.values.clear();
+        return true;
+      }
+      if (is_placeholder_feedback(sweep.values) || (i == 0 && is_placeholder_angle_feedback(sweep.values)))
+        throw std::runtime_error("Invalid feedback at register " + std::to_string(addresses[i]));
+      if (i == 6) publish_touch(decode_touch_registers(sweep.values), sweep.stamp);
+      else {
+        std::copy(sweep.values.begin(), sweep.values.end(), feedback_values(i).begin());
+        feedback_stamp(i) = sweep.stamp;  // Oldest register read, not completion time.
+      }
+      auto &sample = samples_[i];
+      sample.at = sweep.started;
+      sample.acquired = true;
+      sample.due = sample.at + std::chrono::duration_cast<Steady::duration>(std::chrono::duration<double>(1.0 / rates_[i]));
+      sweep.values.clear();
+      if (i < feedback_pubs_.size()) publish_feedback(i);
+      if (i == 0) publish_joint_sample();
+      if (i == 5 && !no_errors()) enabled_ = false;
+      if (startup_enable_ && ready()) {
+        std::string message;
+        if (!set_enabled(true, message)) RCLCPP_WARN(get_logger(), "Enable rejected: %s", message.c_str());
+      }
+    } catch (const std::exception &e) { fault(e.what()); }
+    return true;  // Return to command scheduler after ONE serial transaction.
   }
-  void poll_touch() {
-    const auto data = device_->read_touch();
-    touch_.header.stamp = now();
+  void publish_touch(const TouchData &data, const builtin_interfaces::msg::Time &stamp) {
+    touch_.header.stamp = stamp;
     touch_.valid = true;
     for (size_t i = 0; i < 5; ++i) {
       touch_.normal_force_n[i] = data.normal_raw[i] * 0.01;
@@ -384,12 +548,9 @@ class HandNode : public rclcpp::Node {
     for (size_t i = 0; i < feedback_pubs_.size(); ++i) publish_feedback(i);
   }
   void publish_state() {
-    if (!ready()) enabled_ = false;
-    ++state_.sequence;
-    state_pub_->publish(snapshot());
-    for (size_t i = 0; i < feedback_pubs_.size(); ++i)
-      if (samples_[i].published_valid != fresh(i)) publish_feedback(i);
-    if (touch_.valid && !fresh(6)) { touch_.valid = false; touch_pub_->publish(touch_); }
+    auto state = cached_snapshot();
+    state.sequence = ++sequence_;
+    state_pub_->publish(state);
   }
 
   struct Sample {
@@ -406,7 +567,24 @@ class HandNode : public rclcpp::Node {
   Touch touch_;
   std::array<double, 7> rates_{};
   std::array<Sample, 7> samples_{};
-  size_t cursor_{0};
+  // queue_mutex_ is never held across I/O; cache_mutex_ only protects copies.
+  std::mutex queue_mutex_, cache_mutex_;
+  std::condition_variable wake_;
+  std::deque<Job> jobs_, urgent_jobs_;
+  std::function<void(bool)> latest_angle_;
+  uint64_t command_epoch_{0}, angle_epoch_{0};
+  std::atomic<bool> stopping_{false};
+  std::thread worker_;
+  unsigned feedback_words_per_command_{4};
+  State cached_state_;
+  std::array<Sample, 7> cached_samples_{};
+  uint64_t sequence_{0};
+  struct Sweep {
+    Steady::time_point started{};
+    builtin_interfaces::msg::Time stamp{};
+    std::vector<int16_t> values;
+  };
+  std::array<Sweep, 7> sweeps_{};
   rclcpp::Publisher<State>::SharedPtr state_pub_;
   std::array<rclcpp::Publisher<Feedback>::SharedPtr, 6> feedback_pubs_;
   rclcpp::Publisher<Touch>::SharedPtr touch_pub_;
@@ -418,7 +596,7 @@ class HandNode : public rclcpp::Node {
   rclcpp::Service<GetState>::SharedPtr get_srv_;
   rclcpp::Service<SetEnabled>::SharedPtr enable_srv_;
   rclcpp::Service<Trigger>::SharedPtr stop_srv_, clear_stop_srv_, clear_srv_, reconnect_srv_;
-  rclcpp::TimerBase::SharedPtr poll_timer_, state_timer_;
+  rclcpp::TimerBase::SharedPtr state_timer_;
 };
 }  // namespace rh5dg2
 

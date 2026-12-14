@@ -11,6 +11,8 @@
     serial_timeout_ms: 40
     # These ACK values require exact target/flag readback.
     angle_write_ack: 32
+    # Observed speed reply 0x20; accepted only with all 13 registers matching.
+    speed_write_ack: 32
     stop_write_ack: 2
     single_angle_write_ack: 2
     angle_rate: 5.0

@@ -19,6 +19,9 @@ struct TouchData {
   std::array<uint16_t, 9> palm_raw{};
 };
 
+// Decode a completed 34-register sweep; incomplete sweeps are never samples.
+TouchData decode_touch_registers(const std::vector<int16_t>& words);
+
 struct SerialConfig {
   std::string port;
   int baudrate{115200};
@@ -28,11 +31,12 @@ struct SerialConfig {
   int angle_write_ack{1};
   int stop_write_ack{1};
   int single_angle_write_ack{1};
+  int speed_write_ack{1};
 };
 
 // Serial/RS485 device. Failed transactions disconnect and are never retried;
 // a timed-out write may have executed. Recovery requires explicit connect().
-// Nonstandard angle/stop ACKs require exact register readback. Clearing the
+// Nonstandard angle/speed/stop ACKs require exact register readback. Clearing the
 // stop flag also always requires readback, including with the standard ACK.
 class SerialDevice {
  public:

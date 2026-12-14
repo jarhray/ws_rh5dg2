@@ -286,7 +286,8 @@ def run(left_namespace, right_namespace):
                     wait_state(left, lambda s: list(s.angle_raw) == expected,
                                args.operation_timeout, 'clamped topic target did not reach feedback')
                     left.set_angle(target)
-                    wait_state(left, lambda s: list(s.angle_raw) == target,
+                    restored_ns = monitor.node.get_clock().now().nanoseconds
+                    wait_state(left, lambda s: list(s.angle_raw) == target and stamp_ns(s.angle_stamp) >= restored_ns,
                                args.operation_timeout, 'target restore did not reach feedback')
                 else:
                     require(not result.accepted and 'outside' in result.message.lower(),
@@ -305,7 +306,10 @@ def run(left_namespace, right_namespace):
             require(result.accepted and list(result.applied_values) == expected
                     and result.clamped[3], 'unified command did not clamp negative splay')
             left.set_angle(target)
-            wait_state(left, lambda s: list(s.angle_raw) == target,
+            restored_ns = monitor.node.get_clock().now().nanoseconds
+            # get_state is now a nonblocking cached snapshot. The previous
+            # matching value is not proof of acquisition after this restore.
+            wait_state(left, lambda s: list(s.angle_raw) == target and stamp_ns(s.angle_stamp) >= restored_ns,
                        args.operation_timeout, 'unified target restore did not reach feedback')
 
             for label, kwargs in [

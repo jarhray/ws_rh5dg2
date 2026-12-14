@@ -8,6 +8,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
 
 
 def _launch_pair(context):
@@ -25,7 +26,7 @@ def _launch_pair(context):
     if os.path.realpath(ports['left']) == os.path.realpath(ports['right']):
         raise RuntimeError('Dual-hand mode requires distinct ports; '
                            'two drivers must not share a serial adapter')
-    return [IncludeLaunchDescription(
+    actions = [IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(share, 'launch', 'hand.launch.py')),
         launch_arguments={
             'side': side, 'port': ports[side],
@@ -33,13 +34,27 @@ def _launch_pair(context):
             'enable_write': value('enable_write'),
             'publish_joint_states': value('publish_joint_states'),
             'joint_mapping_confirmed': value('joint_mapping_confirmed'),
+            'visualize': 'false',
         }.items(),
     ) for side in ('left', 'right')]
+    visualize = value('visualize')
+    if visualize not in ('true', 'false'):
+        raise RuntimeError('visualize must be true or false')
+    if visualize == 'true':
+        actions.append(Node(
+            package='rh5dg2_visualization', executable='touch_viewer',
+            arguments=['--side', 'both'], output='screen',
+        ))
+    return actions
 
 
 def generate_launch_description():
-    arguments = [DeclareLaunchArgument('baudrate', default_value='',
-                                       description='Empty uses each side YAML')]
+    arguments = [
+        DeclareLaunchArgument('baudrate', default_value='',
+                              description='Empty uses each side YAML'),
+        DeclareLaunchArgument('visualize', default_value='false', choices=['true', 'false'],
+                              description='Open one read-only viewer for both hands'),
+    ]
     for name in ('enable_write', 'publish_joint_states', 'joint_mapping_confirmed'):
         arguments.append(DeclareLaunchArgument(
             name, default_value='', choices=['', 'true', 'false'],

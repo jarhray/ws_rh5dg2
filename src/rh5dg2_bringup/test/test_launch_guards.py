@@ -43,7 +43,7 @@ class LaunchGuards(unittest.TestCase):
         with patch.object(module, 'get_package_share_directory', return_value=str(ROOT)), \
                 patch.object(module, 'Node') as node:
             module._launch_hand(context_for(module, **overrides))
-        return node.call_args.kwargs
+        return node.call_args_list[0].kwargs
 
     def test_defaults_inherit_each_side_configuration(self):
         for side in ('left', 'right'):
@@ -79,7 +79,7 @@ class LaunchGuards(unittest.TestCase):
         module = load('hand.launch.py')
         self.assertEqual(set(context_for(module).launch_configurations), {
             'side', 'port', 'baudrate', 'hand_id', 'enable_write',
-            'publish_joint_states', 'joint_mapping_confirmed',
+            'publish_joint_states', 'joint_mapping_confirmed', 'visualize',
         })
 
     def test_dual_hand_rejects_aliases_of_one_physical_port(self):
@@ -118,7 +118,44 @@ class LaunchGuards(unittest.TestCase):
                 'port': '/dev/left-adapter' if side == 'left' else '/dev/rh5dg2_right',
                 'baudrate': '', 'hand_id': '' if side == 'left' else '3',
                 'enable_write': 'true', 'publish_joint_states': '', 'joint_mapping_confirmed': '',
+                'visualize': 'false',
             })
+
+    def test_viewer_is_not_created_by_default(self):
+        for filename, function, expected_nodes in (
+                ('hand.launch.py', '_launch_hand', 1), ('dual.launch.py', '_launch_pair', 0)):
+            module = load(filename)
+            with patch.object(module, 'get_package_share_directory', return_value=str(ROOT)), \
+                    patch.object(module, 'Node') as node:
+                getattr(module, function)(context_for(module))
+                self.assertEqual(node.call_count, expected_nodes)
+                for call in node.call_args_list:
+                    self.assertNotEqual(call.kwargs['package'], 'rh5dg2_visualization')
+
+    def test_single_viewer_matches_selected_hand_and_is_optional_process(self):
+        module = load('hand.launch.py')
+        for side in ('left', 'right'):
+            with patch.object(module, 'get_package_share_directory', return_value=str(ROOT)), \
+                    patch.object(module, 'Node') as node:
+                actions = module._launch_hand(context_for(module, side=side, visualize='true'))
+                self.assertEqual(len(actions), 2)
+                self.assertEqual(node.call_count, 2)
+                self.assertEqual(node.call_args.kwargs, {
+                    'package': 'rh5dg2_visualization', 'executable': 'touch_viewer',
+                    'arguments': ['--side', side], 'output': 'screen',
+                })
+
+    def test_dual_viewer_is_one_window_and_disables_nested_viewers(self):
+        module = load('dual.launch.py')
+        with patch.object(module, 'get_package_share_directory', return_value=str(ROOT)), \
+                patch.object(module, 'Node') as node:
+            actions = module._launch_pair(context_for(module, visualize='true'))
+            self.assertEqual(len(actions), 3)
+            node.assert_called_once_with(
+                package='rh5dg2_visualization', executable='touch_viewer',
+                arguments=['--side', 'both'], output='screen')
+            for action in actions[:2]:
+                self.assertEqual(dict(action.launch_arguments)['visualize'], 'false')
 
 
 if __name__ == '__main__':
