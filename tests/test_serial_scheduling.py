@@ -58,7 +58,9 @@ def main():
                 child = subprocess.Popen([str(executable), '--ros-args', '-r', '__ns:='+NAMESPACE,
                     '-p', 'port:='+peer.port, '-p', 'serial_timeout_ms:=250',
                     '-p', 'angle_write_ack:=32', '-p', 'stop_write_ack:=2',
-                    '-p', 'single_angle_write_ack:=2'],
+                    '-p', 'single_angle_write_ack:=2',
+                    # These checks pause sweeps mid-group, so they need per-register polling.
+                    '-p', 'serial_read_mode:=single'],
                     stdout=log, stderr=subprocess.STDOUT,
                     env=dict(os.environ, ROS_LOG_DIR=tmp), start_new_session=True)
             rclpy.init(args=[])

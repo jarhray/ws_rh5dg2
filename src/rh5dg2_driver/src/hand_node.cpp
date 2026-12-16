@@ -54,14 +54,24 @@ class HandNode : public rclcpp::Node {
     serial.stop_write_ack = integer_parameter("stop_write_ack", 1, 0, 255);
     serial.single_angle_write_ack = integer_parameter("single_angle_write_ack", 1, 0, 255);
     serial.speed_write_ack = integer_parameter("speed_write_ack", 1, 0, 255);
+    read_mode_ = parameter<std::string>("serial_read_mode", "auto");
+    if (read_mode_ != "auto" && read_mode_ != "block" && read_mode_ != "single")
+      throw std::invalid_argument("serial_read_mode must be auto, block or single");
+    // auto stays per-register until block replies are verified on this link.
+    serial.single_register_reads = read_mode_ != "block";
+    block_reads_ = read_mode_ == "block";
     startup_enable_ = parameter<bool>("enable_write", true);
     command_max_age_ = parameter<double>("command_max_age_sec", 0.5);
-    feedback_words_per_command_ = integer_parameter("feedback_words_per_command", 4, 1, 34);
+    // 0 = auto: 1 feedback group read between commands in block mode, 4 single
+    // register reads in per-register mode (where one read is only one word).
+    configured_feedback_per_command_ = integer_parameter("feedback_words_per_command", 0, 0, 34);
+    feedback_words_per_command_ = configured_feedback_per_command_ ? configured_feedback_per_command_ : 4;
     if (!std::isfinite(command_max_age_) || command_max_age_ <= 0)
       throw std::invalid_argument("command_max_age_sec must be positive and finite");
     const double slow = rate("slow_rate", 1.0);
-    rates_ = {rate("angle_rate", 5.0), rate("force_rate", 2.0, true),
-              rate("current_rate", 2.0, true), slow, slow, slow, rate("touch_rate", 1.0, true)};
+    rates_ = {rate("angle_rate", 30.0), rate("force_rate", 5.0, true),
+              rate("current_rate", 5.0, true), slow, slow, slow, rate("touch_rate", 30.0, true)};
+    configured_rates_ = rates_;
     const double state_rate = rate("state_rate", 20.0);
     state_.joint_names = joint_names(side);
     state_.force_sensor_present.fill(true);
@@ -112,9 +122,9 @@ class HandNode : public rclcpp::Node {
     publish_all_feedback();
     cache_state();
     state_timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / state_rate), [this] { publish_state(); });
-    RCLCPP_INFO(get_logger(), "%s hand on %s, ID %d; command input %s",
+    RCLCPP_INFO(get_logger(), "%s hand on %s, ID %d; command input %s; serial_read_mode=%s",
                 side.c_str(), serial.port.c_str(), serial.hand_id,
-                startup_enable_ ? "opens after initial feedback" : "disabled");
+                startup_enable_ ? "opens after initial feedback" : "disabled", read_mode_.c_str());
     worker_ = std::thread([this] {
       try { io_loop(); }
       catch (const std::exception &e) {
@@ -367,6 +377,7 @@ class HandNode : public rclcpp::Node {
     invalidate_feedback();
     try {
       device_->connect();
+      read_mode_resolved_ = false;  // Re-verify block replies on the new session.
       for (auto &sample : samples_) sample.due = Steady::now();
       response.success = true;
       response.message = "Reconnected; commands disabled";
@@ -443,6 +454,10 @@ class HandNode : public rclcpp::Node {
   }
   bool poll_one() {
     if (!device_->connected()) return false;
+    if (!read_mode_resolved_) {
+      resolve_read_mode();
+      return true;
+    }
     // A sweep is a sequential measurement, not simultaneous hardware sampling.
     // Never publish an incomplete/overlong sweep as a new valid sample.
     size_t i = samples_.size();
@@ -466,16 +481,26 @@ class HandNode : public rclcpp::Node {
       sweep.stamp = now();
     }
     static constexpr std::array<uint16_t, 7> addresses{1136,1150,1164,1206,1192,1178,3000};
+    const size_t group_size = i == 6 ? 34u : 13u;
     try {
-      const auto word = device_->read_register(addresses[i] + sweep.values.size(), 1);
-      sweep.values.push_back(word.at(0));
-      if (sweep.values.size() != (i == 6 ? 34u : 13u)) return true;
+      // Block: the whole group per call (13 = 12+1, 34 = 32+2 words, see core).
+      // Single: one register per call.
+      const auto words = block_reads_ ? device_->read_register(addresses[i], group_size) :
+          device_->read_register(addresses[i] + sweep.values.size(), 1);
+      sweep.values.insert(sweep.values.end(), words.begin(), words.end());
+      if (sweep.values.size() != group_size) return true;
       if (Steady::now() - sweep.started > std::chrono::seconds(1)) {
         sweep.values.clear();
         return true;
       }
-      if (is_placeholder_feedback(sweep.values) || (i == 0 && is_placeholder_angle_feedback(sweep.values)))
+      if (is_placeholder_feedback(sweep.values) || (i == 0 && is_placeholder_angle_feedback(sweep.values))) {
+        if (block_reads_ && read_mode_ == "auto") {
+          // Known block-read firmware defect: never publish it, fall back.
+          apply_read_mode(false, "block reply filler at register " + std::to_string(addresses[i]));
+          return true;
+        }
         throw std::runtime_error("Invalid feedback at register " + std::to_string(addresses[i]));
+      }
       if (i == 6) publish_touch(decode_touch_registers(sweep.values), sweep.stamp);
       else {
         std::copy(sweep.values.begin(), sweep.values.end(), feedback_values(i).begin());
@@ -493,8 +518,88 @@ class HandNode : public rclcpp::Node {
         std::string message;
         if (!set_enabled(true, message)) RCLCPP_WARN(get_logger(), "Enable rejected: %s", message.c_str());
       }
+    } catch (const BlockReadFiller &e) {
+      // Known block-read firmware defect, detected per transaction: the
+      // sample is never published. auto falls back; forced block faults.
+      if (block_reads_ && read_mode_ == "auto") apply_read_mode(false, e.what());
+      else fault(e.what());
     } catch (const std::exception &e) { fault(e.what()); }
-    return true;  // Return to command scheduler after ONE serial transaction.
+    return true;  // Return to command scheduler after ONE group or register read.
+  }
+  // Runs once per serial session, on the I/O thread, before feedback polling.
+  void resolve_read_mode() {
+    read_mode_resolved_ = true;
+    if (read_mode_ != "auto") {
+      apply_read_mode(read_mode_ == "block", "");
+      return;
+    }
+    try {
+      std::string detail;
+      const bool verified = verify_block_reads(detail);
+      apply_read_mode(verified, detail);
+    } catch (const BlockReadFiller &e) { apply_read_mode(false, e.what()); }
+    catch (const std::exception &e) { fault(std::string("Read-mode verification: ") + e.what()); }
+  }
+  static std::string join(const std::vector<int16_t> &values) {
+    std::string text;
+    for (size_t i = 0; i < values.size(); ++i) text += (i ? "," : "") + std::to_string(values[i]);
+    return text;
+  }
+  // Read-only: compares one block transaction with per-register reads of the
+  // same span. Angle targets are static (no write precedes this), angles are
+  // bracketed by two per-register sweeps so slow residual motion still passes.
+  bool verify_block_reads(std::string &detail) {
+    struct Span { uint16_t address; int tolerance; bool bracket; const char *name; };
+    static constexpr std::array<Span, 3> spans{{
+        {1080, 0, false, "angle targets"}, {1136, 20, true, "angles"}, {1206, 3, false, "temperatures"}}};
+    bool informative = false;
+    for (const auto &span : spans) {
+      const auto before = span.bracket ? device_->read_register(span.address, 13, ReadMode::single) :
+                                         std::vector<int16_t>{};
+      const auto block = device_->read_register(span.address, 13, ReadMode::block);
+      const auto single = device_->read_register(span.address, 13, ReadMode::single);
+      for (size_t k = 0; k < 13; ++k) {
+        const int lo = std::min<int>(single[k], span.bracket ? before[k] : single[k]) - span.tolerance;
+        const int hi = std::max<int>(single[k], span.bracket ? before[k] : single[k]) + span.tolerance;
+        if (block[k] < lo || block[k] > hi) {
+          detail = std::string(span.name) + " at register " + std::to_string(span.address + k) +
+              ": block=[" + join(block) + "] single=[" + join(single) + "]";
+          return false;
+        }
+      }
+      informative = informative || std::any_of(single.begin() + 1, single.end(), [](int16_t v) { return v != 0; });
+    }
+    if (is_placeholder_feedback(device_->read_register(3000, 34, ReadMode::block))) {
+      detail = "touch block reply at register 3000 is 0xAAAA/zero filler";
+      return false;
+    }
+    if (!informative) {
+      detail = "registers too uniform to distinguish block filler from data";
+      return false;
+    }
+    return true;
+  }
+  // Per-register polling cannot sustain block-mode rates (one transaction per
+  // word); cap at the rates measured on the per-register hardware link.
+  void apply_read_mode(bool block, const std::string &detail) {
+    static constexpr std::array<double, 7> single_caps{5.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0};
+    block_reads_ = block;
+    device_->set_single_register_reads(!block);
+    for (auto &sweep : sweeps_) sweep.values.clear();
+    rates_ = configured_rates_;
+    feedback_words_per_command_ = configured_feedback_per_command_ ? configured_feedback_per_command_ :
+        (block ? 1u : 4u);
+    if (!block)
+      for (size_t k = 0; k < rates_.size(); ++k) rates_[k] = std::min(rates_[k], single_caps[k]);
+    if (block) {
+      RCLCPP_INFO(get_logger(), "Serial feedback: chunked block reads (13 = 12+1, 34 = 32+2 words)%s",
+                  read_mode_ == "auto" ? " (verified against per-register reads)" : "");
+    } else if (read_mode_ == "auto") {
+      RCLCPP_WARN(get_logger(), "Block register reads unusable on this link (%s); falling back to "
+                  "per-register reads, feedback rates capped at 5/2/2/1/1 Hz", detail.c_str());
+    } else {
+      RCLCPP_INFO(get_logger(), "Serial feedback: per-register reads, rates capped at 5/2/2/1/1 Hz");
+    }
   }
   void publish_touch(const TouchData &data, const builtin_interfaces::msg::Time &stamp) {
     touch_.header.stamp = stamp;
@@ -565,7 +670,9 @@ class HandNode : public rclcpp::Node {
   std::vector<double> zeros_, directions_;
   State state_;
   Touch touch_;
-  std::array<double, 7> rates_{};
+  std::array<double, 7> rates_{}, configured_rates_{};
+  std::string read_mode_{"auto"};
+  bool block_reads_{false}, read_mode_resolved_{false};
   std::array<Sample, 7> samples_{};
   // queue_mutex_ is never held across I/O; cache_mutex_ only protects copies.
   std::mutex queue_mutex_, cache_mutex_;
@@ -575,7 +682,7 @@ class HandNode : public rclcpp::Node {
   uint64_t command_epoch_{0}, angle_epoch_{0};
   std::atomic<bool> stopping_{false};
   std::thread worker_;
-  unsigned feedback_words_per_command_{4};
+  unsigned feedback_words_per_command_{4}, configured_feedback_per_command_{0};
   State cached_state_;
   std::array<Sample, 7> cached_samples_{};
   uint64_t sequence_{0};

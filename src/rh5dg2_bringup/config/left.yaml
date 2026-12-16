@@ -15,9 +15,15 @@
     speed_write_ack: 32
     stop_write_ack: 2
     single_angle_write_ack: 2
-    angle_rate: 5.0
-    force_rate: 2.0
-    current_rate: 2.0
-    touch_rate: 1.0
+    # auto: verify chunked block reads (13 = 12+1, 34 = 32+2 words) at connect and fall
+    # back to per-register reads if this link returns filler; block / single force a mode.
+    serial_read_mode: auto
+    # Block-read rates. Per-register mode caps them at 5/2/2/1/1 Hz.
+    angle_rate: 30.0
+    force_rate: 5.0
+    current_rate: 5.0
+    touch_rate: 30.0
     slow_rate: 1.0
+    # Feedback reads between consecutive commands; 0 = auto (block 1 group, single 4 words).
+    feedback_words_per_command: 0
     state_rate: 20.0

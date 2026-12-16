@@ -62,24 +62,30 @@ class LaunchGuards(unittest.TestCase):
                 self.assertTrue(parameters['enable_write'])
                 self.assertFalse(parameters['publish_joint_states'])
                 self.assertFalse(parameters['joint_mapping_confirmed'])
-                self.assertEqual(parameters['angle_write_ack'], 32 if side == 'left' else 1)
-                self.assertEqual(parameters['stop_write_ack'], 2 if side == 'left' else 1)
-                self.assertEqual(parameters['single_angle_write_ack'], 2 if side == 'left' else 1)
+                # Both physical hands reply 32 to block angle/speed writes and 2 to
+                # single-angle/stop writes; each requires exact readback.
+                self.assertEqual(parameters['angle_write_ack'], 32)
+                self.assertEqual(parameters['speed_write_ack'], 32)
+                self.assertEqual(parameters['stop_write_ack'], 2)
+                self.assertEqual(parameters['single_angle_write_ack'], 2)
+                self.assertEqual(parameters['serial_read_mode'], 'auto')
 
     def test_explicit_overrides_have_ros_parameter_types(self):
         arguments = self.single(
             side='right', port='/dev/custom', baudrate='57600', hand_id='2',
-            enable_write='true', publish_joint_states='true', joint_mapping_confirmed='false')
+            enable_write='true', publish_joint_states='true', joint_mapping_confirmed='false',
+            serial_read_mode='single')
         self.assertEqual(arguments['parameters'][1], {
             'side': 'right', 'port': '/dev/custom', 'baudrate': 57600, 'hand_id': 2,
             'enable_write': True, 'publish_joint_states': True, 'joint_mapping_confirmed': False,
+            'serial_read_mode': 'single',
         })
 
     def test_launch_surface_has_only_supported_options(self):
         module = load('hand.launch.py')
         self.assertEqual(set(context_for(module).launch_configurations), {
             'side', 'port', 'baudrate', 'hand_id', 'enable_write',
-            'publish_joint_states', 'joint_mapping_confirmed', 'visualize',
+            'publish_joint_states', 'joint_mapping_confirmed', 'serial_read_mode', 'visualize',
         })
 
     def test_dual_hand_rejects_aliases_of_one_physical_port(self):
@@ -118,7 +124,7 @@ class LaunchGuards(unittest.TestCase):
                 'port': '/dev/left-adapter' if side == 'left' else '/dev/rh5dg2_right',
                 'baudrate': '', 'hand_id': '' if side == 'left' else '3',
                 'enable_write': 'true', 'publish_joint_states': '', 'joint_mapping_confirmed': '',
-                'visualize': 'false',
+                'serial_read_mode': '', 'visualize': 'false',
             })
 
     def test_viewer_is_not_created_by_default(self):

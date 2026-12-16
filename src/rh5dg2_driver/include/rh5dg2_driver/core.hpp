@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <termios.h>
@@ -22,17 +23,33 @@ struct TouchData {
 // Decode a completed 34-register sweep; incomplete sweeps are never samples.
 TouchData decode_touch_registers(const std::vector<int16_t>& words);
 
+// Largest block read the RH5DG2 firmware answers correctly (even counts only).
+inline constexpr size_t kMaxBlockWords = 32;
+
+// A checksummed block reply carrying the known 0xAAAA/zero filler. The
+// transaction itself was valid, so the session stays connected; the caller
+// decides whether to fall back to per-register reads or to fault.
+struct BlockReadFiller : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 struct SerialConfig {
   std::string port;
   int baudrate{115200};
   int hand_id{1};
   int timeout_ms{40};
-  bool single_register_reads{true};
+  // false: block reads, split into firmware-safe chunks (default).
+  // true: one transaction per register (fallback for links whose block
+  // replies are unusable, e.g. checksummed 0xAAAA/zero filler).
+  bool single_register_reads{false};
   int angle_write_ack{1};
   int stop_write_ack{1};
   int single_angle_write_ack{1};
   int speed_write_ack{1};
 };
+
+// configured: the device's current block/single setting.
+enum class ReadMode { configured, block, single };
 
 // Serial/RS485 device. Failed transactions disconnect and are never retried;
 // a timed-out write may have executed. Recovery requires explicit connect().
@@ -49,7 +66,11 @@ class SerialDevice {
   void connect();
   void disconnect() noexcept;
   bool connected() const noexcept { return connected_.load(); }
-  std::vector<int16_t> read_register(uint16_t address, size_t word_count);
+  std::vector<int16_t> read_register(uint16_t address, size_t word_count,
+                                     ReadMode mode = ReadMode::configured);
+  // Selects the mode for feedback reads and write readbacks; no I/O.
+  void set_single_register_reads(bool single);
+  bool single_register_reads();
   void write_register(uint16_t address, const std::vector<int16_t>& values);
   TouchData read_touch();
 
@@ -57,7 +78,7 @@ class SerialDevice {
   using Bytes = std::vector<uint8_t>;
   using Clock = std::chrono::steady_clock;
 
-  Bytes read_bytes(uint16_t address, size_t words, bool force_single = false);
+  Bytes read_bytes(uint16_t address, size_t words, ReadMode mode = ReadMode::configured);
   void close_locked() noexcept;
   int remaining_ms(Clock::time_point deadline) const;
   bool wait_fd(short events, Clock::time_point deadline);

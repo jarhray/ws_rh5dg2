@@ -34,6 +34,7 @@ def _launch_pair(context):
             'enable_write': value('enable_write'),
             'publish_joint_states': value('publish_joint_states'),
             'joint_mapping_confirmed': value('joint_mapping_confirmed'),
+            'serial_read_mode': value('serial_read_mode'),
             'visualize': 'false',
         }.items(),
     ) for side in ('left', 'right')]
@@ -59,6 +60,9 @@ def generate_launch_description():
         arguments.append(DeclareLaunchArgument(
             name, default_value='', choices=['', 'true', 'false'],
             description='Empty uses each side YAML'))
+    arguments.append(DeclareLaunchArgument(
+        'serial_read_mode', default_value='', choices=['', 'auto', 'block', 'single'],
+        description='Empty uses each side YAML'))
     for side in ('left', 'right'):
         for name in ('port', 'hand_id'):
             arguments.append(DeclareLaunchArgument(

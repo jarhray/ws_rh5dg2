@@ -53,7 +53,7 @@ def require(condition, message):
 class PseudoHand:
     """A strict RS485 peer; a lost ACK still applies the target to the device."""
 
-    def __init__(self, angle_ack=1, stop_ack=1, single_angle_ack=1, speed_ack=1):
+    def __init__(self, angle_ack=1, stop_ack=1, single_angle_ack=1, speed_ack=1, block_reads='ok'):
         self.master, self.slave = pty.openpty()
         self.port = os.ttyname(self.slave)
         require(self.port.startswith('/dev/pts/') and self.port[9:].isdigit(),
@@ -69,6 +69,9 @@ class PseudoHand:
         self.stop_ack = stop_ack
         self.single_angle_ack = single_angle_ack
         self.speed_ack = speed_ack
+        # 'ok': multi-register reads return data; 'filler': emulate the physical
+        # 2026-10-13 link, whose block replies hold only the first word, then 0xAAAA/zeros.
+        self.block_reads = block_reads
         self.ignore_stop_clear = False
         self.angle_lower_limits = {}
         self.registers = {}
@@ -103,6 +106,9 @@ class PseudoHand:
                 raise RuntimeError('PTY emulator failed') from self.error
             return list(self.requests)
 
+    def reads(self):
+        return [frame for frame in self.snapshot() if frame['command'] == 0x11]
+
     def writes(self):
         return [frame for frame in self.snapshot() if frame['command'] == 0x12]
 
@@ -134,13 +140,19 @@ class PseudoHand:
         require(command in (0x11, 0x12), 'Driver sent an unknown command')
         with self.lock:
             self.requests.append({'command': command, 'address': address,
+                                  'words': frame[7] // 2 if command == 0x11 else None,
                                   'frame': bytes(frame)})
             if command == 0x11:
                 require(len(frame) == 9 and frame[3] == 4, 'Bad read request size')
                 byte_count = frame[7]
-                require(byte_count == 2, 'Default serial backend must read one register at a time')
                 require(byte_count > 0 and byte_count % 2 == 0, 'Invalid read size')
-                values = [self.registers[address + i] for i in range(byte_count // 2)]
+                count = byte_count // 2
+                # Measured RH5DG2 firmware corrupts odd counts >= 5 and counts > 32.
+                require(count == 1 or (count % 2 == 0 and count <= 32),
+                        'Driver sent a block size the RH5DG2 firmware answers incorrectly')
+                values = [self.registers[address + i] for i in range(count)]
+                if len(values) > 1 and self.block_reads == 'filler':
+                    values = [values[0], -21846] + [0] * (len(values) - 2)
                 payload = struct.pack('<' + 'h' * len(values), *values)
                 should_drop = False
             else:
@@ -467,6 +479,48 @@ def exercise(harness, peer):
     print('PASS emergency stop and clear-stop are explicit operations on the PTY', flush=True)
 
 
+def check_read_modes(harness, left_peer, right_peer):
+    """Auto mode: verified block reads on a capable link, fallback on the filler link."""
+    from rh5dg2_py import HandClient
+
+    harness.pause(0.4)
+    # Left emulates the physical filler firmware: after verification every
+    # feedback read is per-register, and no filler sample was published.
+    recent = left_peer.reads()[-30:]
+    require(len(recent) == 30 and all(r['words'] == 1 for r in recent),
+            'Filler link did not fall back to per-register reads')
+    state = harness.wait_fresh()
+    require(state.connected and -21846 not in state.angle_raw, 'Filler data reached feedback')
+    # Right supports block reads: each group is ONE transaction of 13/34 words.
+    with HandClient(RIGHT_NAMESPACE, timeout_sec=3.0) as right:
+        deadline = time.monotonic() + 3.0
+        while not right.get_state().angle_valid:
+            require(time.monotonic() < deadline, 'Right hand feedback not ready')
+            harness.pause(0.02)
+        harness.pause(0.5)
+        recent = right_peer.reads()[-40:]
+        sizes = {r['words'] for r in recent}
+        require(len(recent) == 40 and sizes <= {12, 1, 32, 2} and {12, 32} <= sizes,
+                'Verified link does not poll in 12+1 / 32+2 word chunks: %s' % sorted(sizes))
+        groups = {r['address'] for r in recent if r['words'] > 2}
+        require({1136, 3000} <= groups, 'Block polling skipped angle or touch groups')
+        before = len(right_peer.reads())
+        harness.pause(1.0)
+        angle_reads = [r for r in right_peer.reads()[before:] if r['address'] == 1136]
+        require(len(angle_reads) >= 15, 'Block-mode angle rate did not increase: %d/s' % len(angle_reads))
+        # Firmware starting to return filler at runtime: never published, no
+        # fault; the driver drops back to per-register reads and stays fresh.
+        with right_peer.lock:
+            right_peer.block_reads = 'filler'
+        harness.pause(0.4)
+        state = right.get_state()
+        require(state.connected and state.angle_valid and -21846 not in state.angle_raw,
+                'Runtime block filler faulted the driver or was published')
+        recent = right_peer.reads()[-15:]
+        require(all(r['words'] == 1 for r in recent), 'Runtime filler did not trigger fallback')
+    print('PASS auto read mode: verified block reads, per-register fallback on filler links', flush=True)
+
+
 def check_control_readback(peer):
     script = Path(__file__).resolve().parents[1] / 'scripts/probe_serial.py'
     before = len(peer.snapshot())
@@ -596,7 +650,8 @@ def main():
     executable = Path(get_package_prefix('rh5dg2_driver')) / 'lib/rh5dg2_driver/hand_node'
     require(executable.is_file(), 'Build and source this workspace before running this test')
     os.environ['ROS_LOCALHOST_ONLY'] = '1'
-    peer = PseudoHand(angle_ack=32, stop_ack=2, single_angle_ack=2, speed_ack=32)
+    peer = PseudoHand(angle_ack=32, stop_ack=2, single_angle_ack=2, speed_ack=32,
+                      block_reads='filler')
     right_peer = PseudoHand()
     children = []
     harness = None
@@ -630,6 +685,7 @@ def main():
             for parameter, message in [
                 ('hand_id:=0', 'hand_id outside allowed range'),
                 ('angle_rate:=0.0', 'angle_rate must be in'),
+                ('serial_read_mode:=fast', 'serial_read_mode must be'),
             ]:
                 result = subprocess.run(
                     [str(executable), '--ros-args', '-p', 'port:=' + missing, '-p', parameter],
@@ -669,6 +725,7 @@ def main():
                     'Already owned serial device did not fail clearly: ' + result.stdout)
             require(not peer.writes(), 'Competing startup sent a hardware write')
             print('PASS an already owned port fails startup without register writes', flush=True)
+            check_read_modes(harness, peer, right_peer)
             exercise(harness, peer)
             check_topic_demo(harness, right_peer, RIGHT_NAMESPACE)
             right_write_count = len(right_peer.writes())

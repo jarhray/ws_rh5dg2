@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <exception>
+#include <algorithm>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
@@ -112,6 +113,29 @@ void check_read_request(const Bytes& bytes, uint16_t address, size_t byte_count)
           "Read operation did not issue the exact expected read-only frame");
 }
 
+// Expected firmware-safe block chunks: even counts <= 32, a final single word.
+std::vector<std::pair<uint16_t, size_t>> block_chunks(uint16_t address, size_t words) {
+  std::vector<std::pair<uint16_t, size_t>> chunks;
+  for (size_t done = 0; done < words;) {
+    const size_t remaining = words - done;
+    const size_t chunk = remaining == 1 ? 1 : std::min<size_t>(remaining, 32) & ~size_t{1};
+    chunks.emplace_back(static_cast<uint16_t>(address + done), chunk);
+    done += chunk;
+  }
+  return chunks;
+}
+
+// Answer one chunked block read exactly as the driver must request it.
+void serve_block(int master, uint16_t address, const std::vector<int16_t>& values) {
+  size_t offset = 0;
+  for (const auto& [start, count] : block_chunks(address, values.size())) {
+    check_read_request(request(master), start, count * 2);
+    send(master, reply(1, 0x11, start, words({values.begin() + static_cast<std::ptrdiff_t>(offset),
+                                              values.begin() + static_cast<std::ptrdiff_t>(offset + count)})));
+    offset += count;
+  }
+}
+
 void scenario(const std::function<void(int)>& peer,
               const std::function<void(rh5dg2::SerialDevice&)>& exercise, int timeout_ms = 150,
               bool single_reads = false, int angle_ack = 1, int stop_ack = 1,
@@ -135,7 +159,7 @@ void scenario(const std::function<void(int)>& peer,
 
 void test_resynchronization() {
   scenario([](int master) {
-    check_read_request(request(master), 1136, 6);
+    check_read_request(request(master), 1136, 8);
     Bytes stream(1000, 0x44);
     // Incorrect length claiming a long frame, overlapping headers, then frames
     // with incorrect ID, command, address, length, and checksum.
@@ -146,19 +170,20 @@ void test_resynchronization() {
       reply(1, 0x12, 1136, words({91, 92, 93})),
       reply(1, 0x11, 1080, words({91, 92, 93})),
       reply(1, 0x11, 1136, words({91})),
+      reply(1, 0x11, 1136, words({91, 92, 93})),
     };
     for (const auto& frame : invalid) stream.insert(stream.end(), frame.begin(), frame.end());
-    auto corrupt = reply(1, 0x11, 1136, words({94, 95, 96}));
+    auto corrupt = reply(1, 0x11, 1136, words({94, 95, 96, 97}));
     corrupt.back() ^= 0x80;
     stream.insert(stream.end(), corrupt.begin(), corrupt.end());
     send(master, stream);
-    const auto good = reply(1, 0x11, 1136, words({1800, -120, -32768}));
+    const auto good = reply(1, 0x11, 1136, words({1800, -120, -32768, 7}));
     for (size_t i = 0; i < good.size(); ++i) {
       send(master, Bytes{good[i]});
       std::this_thread::sleep_for(1ms);
     }
   }, [](rh5dg2::SerialDevice& device) {
-    require(device.read_register(1136, 3) == std::vector<int16_t>({1800, -120, -32768}),
+    require(device.read_register(1136, 4) == std::vector<int16_t>({1800, -120, -32768, 7}),
             "Parser accepted malformed frame or lost fragmented valid reply");
     require(device.connected(), "Valid fragmented response disconnected device");
   });
@@ -166,7 +191,7 @@ void test_resynchronization() {
 
 void test_touch() {
   scenario([](int master) {
-    check_read_request(request(master), 3000, 68);
+    check_read_request(request(master), 3000, 64);
     Bytes payload(68, 0);
     for (size_t finger = 0; finger < 5; ++finger) {
       payload[finger * 10] = static_cast<uint8_t>(finger + 1);
@@ -181,7 +206,9 @@ void test_touch() {
       payload[50 + palm * 2] = static_cast<uint8_t>(palm);
       payload[51 + palm * 2] = 1;
     }
-    send(master, reply(1, 0x11, 3000, payload));
+    send(master, reply(1, 0x11, 3000, Bytes(payload.begin(), payload.begin() + 64)));
+    check_read_request(request(master), 3032, 4);
+    send(master, reply(1, 0x11, 3032, Bytes(payload.begin() + 64, payload.end())));
   }, [](rh5dg2::SerialDevice& device) {
     const auto touch = device.read_touch();
     for (size_t i = 0; i < 5; ++i) {
@@ -195,7 +222,7 @@ void test_touch() {
 
 void test_short_touch_rejected() {
   scenario([](int master) {
-    check_read_request(request(master), 3000, 68);
+    check_read_request(request(master), 3000, 64);
     send(master, reply(1, 0x11, 3000, Bytes(50, 0)));
   }, [](rh5dg2::SerialDevice& device) {
     must_throw([&] { device.read_touch(); }, "Incomplete touch payload accepted");
@@ -357,17 +384,25 @@ void test_write_timeout_and_no_retry() {
 
 void test_device_specific_angle_ack() {
   const std::vector<int16_t> targets{1800,1800,1800,0,1800,0,1850,1850,1850,1850,1700,1600,2040};
+  for (const bool single : {false, true}) {
   for (const auto mode : {0, 1, 2}) {  // exact match, mismatch, missing readback
     scenario([&](int master) {
       const auto write = request(master);
       require(write.size() == 34 && write[4] == 0x12, "Expected one complete angle write");
       // Captured physical response on 2026-10-13, including its checksum.
       send(master, {0x90,0xeb,0x01,0x04,0x12,0x38,0x04,0x20,0x73});
+      auto readback = targets;
+      if (mode == 1) ++readback[4];
+      if (!single) {
+        // Block mode: the target bank is read back as 12 + 1 words.
+        if (mode != 2) serve_block(master, 1080, readback);
+        else check_read_request(request(master), 1080, 24);
+        return;
+      }
       for (size_t i = 0; i < targets.size(); ++i) {
         check_read_request(request(master), static_cast<uint16_t>(1080+i), 2);
         if (mode == 2 && i == 4) return;
-        const int16_t value = static_cast<int16_t>(targets[i] + (mode == 1 && i == 4 ? 1 : 0));
-        send(master, reply(1, 0x11, static_cast<uint16_t>(1080+i), words({value})));
+        send(master, reply(1, 0x11, static_cast<uint16_t>(1080+i), words({readback[i]})));
       }
     }, [&](rh5dg2::SerialDevice& device) {
       if (mode == 0) {
@@ -378,8 +413,22 @@ void test_device_specific_angle_ack() {
         require(!device.connected(), "Failed verification left session active");
         must_throw([&] { device.write_register(1080, targets); }, "Failed verification allowed retry");
       }
-    }, 70, false, 32);  // Readback must be single-word even in block feedback mode.
+    }, 70, single, 32);
   }
+  }
+  // Block filler (observed 2026-10-13) can never verify a target write.
+  scenario([&](int master) {
+    request(master);
+    send(master, {0x90,0xeb,0x01,0x04,0x12,0x38,0x04,0x20,0x73});
+    std::vector<int16_t> filler(12, 0);
+    filler[0] = targets[0];
+    filler[1] = -21846;
+    check_read_request(request(master), 1080, 24);
+    send(master, reply(1, 0x11, 1080, words(filler)));
+  }, [&](rh5dg2::SerialDevice& device) {
+    must_throw([&] { device.write_register(1080, targets); }, "Block filler verified an angle write");
+    require(!device.connected(), "Filler readback left session active");
+  }, 70, false, 32);
   scenario([](int master) {
     request(master);
     send(master, reply(1, 0x12, 1080, {33}));
@@ -398,6 +447,7 @@ void test_device_specific_angle_ack() {
 void test_device_specific_speed_ack() {
   const std::vector<int16_t> speeds{1000,1001,1002,1003,1004,1005,1006,
                                     1007,1008,1009,1010,1011,1012};
+  for (const bool single : {false, true}) {
   for (const auto mode : {0, 1, 2, 3, 4}) { // match, mismatch, timeout, wrong ACK, bad checksum
     scenario([&](int master) {
       const auto write = request(master);
@@ -409,11 +459,17 @@ void test_device_specific_speed_ack() {
       if (mode == 4) ack.back() ^= 1;
       send(master, ack);
       if (mode >= 3) return;
+      auto readback = speeds;
+      if (mode == 1) ++readback[12];
+      if (!single) {
+        if (mode != 2) serve_block(master, 1108, readback);
+        else check_read_request(request(master), 1108, 24);
+        return;
+      }
       for (size_t i = 0; i < speeds.size(); ++i) {
         check_read_request(request(master), static_cast<uint16_t>(1108+i), 2);
         if (mode == 2 && i == 12) return;
-        const auto value = static_cast<int16_t>(speeds[i] + (mode == 1 && i == 12 ? 1 : 0));
-        send(master, reply(1, 0x11, static_cast<uint16_t>(1108+i), words({value})));
+        send(master, reply(1, 0x11, static_cast<uint16_t>(1108+i), words({readback[i]})));
       }
     }, [&](rh5dg2::SerialDevice& device) {
       if (mode == 0) {
@@ -424,7 +480,8 @@ void test_device_specific_speed_ack() {
         require(!device.connected(), "Unverified speed write left connection open");
         must_throw([&] { device.write_register(1108, speeds); }, "Uncertain speed write allowed retry");
       }
-    }, 70, false, 1, 1, 1, 32);
+    }, 70, single, 1, 1, 1, 32);
+  }
   }
   // Opt-in is restricted to the complete speed bank. Other settings and
   // partial/offset speed writes continue to require their own ACK policy.
@@ -475,8 +532,8 @@ void test_exclusive_and_reconnect() {
 
 void test_incomplete_reply_and_noisy_timeout() {
   scenario([](int master) {
-    check_read_request(request(master), 1136, 26);
-    auto incomplete = reply(1, 0x11, 1136, words(std::vector<int16_t>(13, 1500)));
+    check_read_request(request(master), 1136, 24);
+    auto incomplete = reply(1, 0x11, 1136, words(std::vector<int16_t>(12, 1500)));
     incomplete.pop_back();
     send(master, incomplete);
   }, [](rh5dg2::SerialDevice& device) {
@@ -484,7 +541,7 @@ void test_incomplete_reply_and_noisy_timeout() {
     require(!device.connected(), "Incomplete frame did not invalidate session");
   }, 60);
   scenario([](int master) {
-    check_read_request(request(master), 1136, 26);
+    check_read_request(request(master), 1136, 24);
     for (int i = 0; i < 20; ++i) {
       send(master, Bytes(128, 0x90));
       std::this_thread::sleep_for(5ms);
@@ -552,6 +609,62 @@ void test_single_register_partial_failure() {
   }, 40, true);
 }
 
+void test_read_mode_selection() {
+  require(!rh5dg2::SerialConfig{}.single_register_reads, "Block reads are not the default");
+  scenario([](int master) {
+    serve_block(master, 1136, std::vector<int16_t>(13, 1500));
+    for (uint16_t i = 0; i < 3; ++i) {
+      check_read_request(request(master), 1136+i, 2);
+      send(master, reply(1, 0x11, 1136+i, words({static_cast<int16_t>(1600+i)})));
+    }
+    for (uint16_t i = 0; i < 2; ++i) {
+      check_read_request(request(master), 1206+i, 2);
+      send(master, reply(1, 0x11, 1206+i, words({30})));
+    }
+    serve_block(master, 3000, std::vector<int16_t>(34, 0));
+  }, [](rh5dg2::SerialDevice &device) {
+    require(!device.single_register_reads(), "Configured block mode not reported");
+    require(device.read_register(1136, 13) == std::vector<int16_t>(13, 1500), "Block group read failed");
+    require(device.read_register(1136, 3, rh5dg2::ReadMode::single) ==
+            std::vector<int16_t>({1600, 1601, 1602}), "Explicit per-register read failed");
+    device.set_single_register_reads(true);
+    require(device.single_register_reads(), "Mode switch not applied");
+    require(device.read_register(1206, 2) == std::vector<int16_t>({30, 30}), "Switched per-register read failed");
+    require(device.read_register(3000, 34, rh5dg2::ReadMode::block) == std::vector<int16_t>(34, 0),
+            "Explicit block read ignored while per-register mode is active");
+  });
+}
+
+void test_block_chunking() {
+  // A filler chunk raises BlockReadFiller without closing the session.
+  scenario([](int master) {
+    std::vector<int16_t> filler(12, 0);
+    filler[0] = 1648;
+    filler[1] = -21846;
+    check_read_request(request(master), 1136, 24);
+    send(master, reply(1, 0x11, 1136, words(filler)));
+    check_read_request(request(master), 1136, 2);
+    send(master, reply(1, 0x11, 1136, words({1648})));
+  }, [](rh5dg2::SerialDevice &device) {
+    bool filler = false;
+    try { device.read_register(1136, 13); } catch (const rh5dg2::BlockReadFiller &) { filler = true; }
+    require(filler, "Captured block filler returned as data");
+    require(device.connected(), "Valid filler transaction disconnected the session");
+    require(device.read_register(1136, 1, rh5dg2::ReadMode::single)[0] == 1648, "Fallback read failed");
+  });
+  // Every request must be one word or an even count <= 32 (2026-12-16 hardware scan).
+  for (const size_t count : {1, 2, 3, 5, 12, 13, 14, 32, 33, 34, 126}) {
+    std::vector<int16_t> values(count);
+    for (size_t i = 0; i < count; ++i) values[i] = static_cast<int16_t>(100 + i);
+    scenario([&](int master) { serve_block(master, 1000, values); },
+             [&](rh5dg2::SerialDevice &device) {
+      require(device.read_register(1000, count) == values, "Chunked block read reassembled wrongly");
+    });
+    for (const auto& [start, chunk] : block_chunks(1000, count))
+      require(chunk == 1 || (chunk % 2 == 0 && chunk <= 32), "Unsafe block size planned");
+  }
+}
+
 void test_invalid_arguments() {
   must_throw([] { rh5dg2::SerialDevice({""}); }, "Empty port accepted");
   must_throw([] { rh5dg2::SerialDevice({"/not-opened", 115200, 0, 100}); }, "Broadcast ID accepted");
@@ -593,7 +706,9 @@ int main() {
     {"incomplete frame and noisy deadline", test_incomplete_reply_and_noisy_timeout},
     {"disconnected peer", test_disconnected_peer}, {"argument validation", test_invalid_arguments},
     {"single-register feedback and touch", test_single_register_reads},
-    {"single-register partial failure", test_single_register_partial_failure}
+    {"single-register partial failure", test_single_register_partial_failure},
+    {"block/single read-mode selection", test_read_mode_selection},
+    {"firmware-safe block chunking", test_block_chunking}
   };
   size_t failures = 0;
   for (const auto& test : tests) {

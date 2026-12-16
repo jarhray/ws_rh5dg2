@@ -94,6 +94,11 @@ int main() {
     const std::vector<int16_t> captured_single{1648,1650,1652,0,1651,0,1857,1853,1850,1852,1702,1582,2046};
     require(!rh5dg2::is_placeholder_feedback(captured_single), "Real single-register readings rejected");
     require(!rh5dg2::is_placeholder_feedback(std::vector<int16_t>(13,0)), "Zero error sample rejected");
+    std::vector<int16_t> touch_filler(34, 0);
+    touch_filler[0] = 12;
+    touch_filler[1] = -21846;
+    require(rh5dg2::is_placeholder_feedback(touch_filler), "34-word touch block filler not rejected");
+    require(!rh5dg2::is_placeholder_feedback(std::vector<int16_t>(34, 0)), "Untouched sensor sample rejected");
     require(rh5dg2::is_placeholder_angle_feedback({1648,0,0,0,0,0,0,0,0,0,0,0,0}),
             "Captured zero-padded block angles accepted");
     require(rh5dg2::is_placeholder_angle_feedback(std::vector<int16_t>(13,0)), "Uninitialized angles accepted");

@@ -107,7 +107,7 @@ ros2 launch rh5dg2_visualization touch.launch.py side:=both mapping_file:=/absol
 
 窗口订阅 `/inspire/<side>/touch`（`rh5dg2_interfaces/msg/TouchState`）及 `/inspire/<side>/state`（`HandState`）。触觉订阅使用 best-effort sensor-data QoS，与现有驱动兼容；状态栏分别显示触觉新鲜度和驱动连接／命令使能状态。
 
-Qt 每 50 ms 刷新一次画面，即 20 Hz。当前驱动配置的 `touch_rate` 为 1 Hz，实际采集速度还受串口事务耗时影响；状态话题的 20 Hz 也不代表触觉采样率。曲线只为新的采集时间戳增加点，采样频率根据最近接收的新样本计算。
+Qt 每 50 ms 刷新一次画面，即 20 Hz。当前驱动配置的 `touch_rate` 为 30 Hz（退回逐寄存器读取时为 1 Hz），高于画面刷新率，但曲线按采集时间戳逐点记录，实际采集速度还受串口事务耗时影响；状态话题的 20 Hz 也不代表触觉采样率。曲线只为新的采集时间戳增加点，采样频率根据最近接收的新样本计算。
 
 窗口默认在 3 秒内没有新的有效样本时标记过期并将测点及缓存数值变灰；`valid=false` 会显示无效并重置该手的采样历史，避免故障前后的点相连。ROS 接收侧还检查采集时间戳，避免将首次收到的旧缓存当成新数据。曲线时间轴使用本机接收时间，超出过期阈值的采样间隔断开绘制。
 

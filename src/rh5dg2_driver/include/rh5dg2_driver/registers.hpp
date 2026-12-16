@@ -14,7 +14,8 @@ namespace rh5dg2
   {
     // Observed on the physical link on 2026-10-13: only the first word is
     // meaningful; 0xAAAA and zero padding fill the rest of a block response.
-    return values.size() == 13 && values[1] == static_cast<int16_t>(-21846) &&
+    // Applies to any group size (13 feedback words, 34 touch words).
+    return values.size() >= 2 && values[1] == static_cast<int16_t>(-21846) &&
            std::all_of(values.begin() + 2, values.end(), [](int16_t value)
                        { return value == 0; });
   }

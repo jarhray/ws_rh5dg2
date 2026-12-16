@@ -32,6 +32,11 @@ CONTROL_READBACK = (
     ('angle_targets', 1080, 13), ('angles', 1136, 13), ('errors', 1178, 13),
 )
 SPEED_READBACK = (('speed_targets', 1108, 13),)
+# Block-vs-per-register comparison, the same check the driver's auto mode runs.
+COMPARE_BLOCK = (('angle_targets', 1080, 13), ('angles', 1136, 13), ('forces', 1150, 13),
+                 ('currents', 1164, 13), ('errors', 1178, 13), ('motor_status', 1192, 13),
+                 ('temperatures', 1206, 13), ('touch', 3000, 34))
+FILLER = -21846  # 0xAAAA as int16
 
 
 def read_request(hand_id, address, words):
@@ -81,8 +86,57 @@ def transact(fd, hand_id, address, words, timeout):
             'frame_valid': False, 'error': 'No matching, checksummed response before deadline'}
 
 
+def block_chunks(address, words):
+    """Firmware-safe chunks, as in the driver: even counts <= 32, a final single word.
+
+    Measured 2026-12-16: odd counts >= 5 return a stale last word, 13 words can
+    return only the first word, and > 32 words corrupt the tail.
+    """
+    done = 0
+    while done < words:
+        remaining = words - done
+        chunk = 1 if remaining == 1 else min(remaining, 32) & ~1
+        yield address + done, chunk
+        done += chunk
+
+
+def compare_block(fd, hand_id, timeout):
+    """Read each group with chunked block reads and per register; report differences."""
+    usable = True
+    for name, address, words in COMPARE_BLOCK:
+        values, frames, filler = [], [], False
+        for start, count in block_chunks(address, words):
+            block = transact(fd, hand_id, start, count, timeout)
+            if not block['frame_valid']:
+                print(json.dumps(dict(block, name=name, address=start, words=count)), flush=True)
+                return 1
+            chunk = block['values']
+            filler = filler or (count >= 4 and chunk[1] == FILLER and not any(chunk[2:]))
+            values.extend(chunk)
+            frames.append(block['frame_hex'])
+        single = []
+        for index in range(words):
+            result = transact(fd, hand_id, address + index, 1, timeout)
+            if not result['frame_valid']:
+                print(json.dumps(dict(result, name=f'{name}[{index}]', address=address + index, words=1)),
+                      flush=True)
+                return 1
+            single.extend(result['values'])
+        max_diff = max(abs(a - b) for a, b in zip(values, single))
+        usable = usable and not filler and (max_diff == 0 or name not in ('angle_targets', 'errors'))
+        print(json.dumps({'name': name, 'address': address, 'words': words,
+                          'chunks': [count for _, count in block_chunks(address, words)],
+                          'block': values, 'single': single, 'max_abs_diff': max_diff,
+                          'filler': filler, 'block_frames_hex': frames}), flush=True)
+    print(json.dumps({'block_reads_usable': usable,
+                      'note': 'Moving channels differ slightly between the two reads; '
+                              'filler or static-register mismatches mean block reads are unusable'}),
+          flush=True)
+    return 0
+
+
 def run(port, baud, hand_id, timeout, single_registers=False, control_readback=False,
-        speed_readback=False):
+        speed_readback=False, block_compare=False):
     speed = getattr(termios, 'B' + str(baud), None)
     if speed is None:
         raise ValueError('Unsupported baud rate')
@@ -111,6 +165,8 @@ def run(port, baud, hand_id, timeout, single_registers=False, control_readback=F
             if select.select([fd], [], [], min(quiet_end, hard_end) - now)[0]:
                 os.read(fd, 512)
                 quiet_end = time.monotonic() + timeout
+        if block_compare:
+            return compare_block(fd, hand_id, timeout)
         reads = SPEED_READBACK if speed_readback else CONTROL_READBACK if control_readback else READS
         if single_registers or control_readback or speed_readback:
             reads = tuple((f'{name}[{index}]', address + index, 1)
@@ -144,12 +200,15 @@ def main():
                         help='read all angle targets, actual angles and errors, one register at a time; no writes')
     readback.add_argument('--speed-readback', action='store_true',
                          help='read all 13 speed registers separately; no writes')
+    readback.add_argument('--compare-block', action='store_true',
+                         help='read every feedback group as one block and per register, then compare; no writes')
     args = parser.parse_args()
     if not 1 <= args.hand_id <= 254 or not 0.01 <= args.timeout <= 2:
         parser.error('hand-id must be 1..254 and timeout 0.01..2 seconds')
     try:
         return run(args.port, args.baud, args.hand_id, args.timeout,
-                   args.single_registers, args.control_readback, args.speed_readback)
+                   args.single_registers, args.control_readback, args.speed_readback,
+                   args.compare_block)
     except (OSError, ValueError, RuntimeError, termios.error) as error:
         print('Read-only probe failed: ' + str(error), file=sys.stderr)
         return 1

@@ -17,12 +17,15 @@ def _launch_hand(context):
         get_package_share_directory('rh5dg2_bringup'), 'config', f'{side}.yaml')
     overrides = {'side': side}
     for name in ('port', 'baudrate', 'hand_id', 'enable_write',
-                 'publish_joint_states', 'joint_mapping_confirmed'):
+                 'publish_joint_states', 'joint_mapping_confirmed', 'serial_read_mode'):
         value = LaunchConfiguration(name).perform(context)
         if not value:
             continue
         if name in ('baudrate', 'hand_id'):
             value = int(value)
+        elif name == 'serial_read_mode':
+            if value not in ('auto', 'block', 'single'):
+                raise RuntimeError('serial_read_mode must be auto, block or single')
         elif name != 'port':
             if value not in ('true', 'false'):
                 raise RuntimeError(f'{name} must be true or false')
@@ -57,4 +60,7 @@ def generate_launch_description():
         arguments.append(DeclareLaunchArgument(
             name, default_value='', choices=['', 'true', 'false'],
             description='Empty uses the selected side YAML'))
+    arguments.append(DeclareLaunchArgument(
+        'serial_read_mode', default_value='', choices=['', 'auto', 'block', 'single'],
+        description='Empty uses the selected side YAML (auto: verified block reads)'))
     return LaunchDescription(arguments + [OpaqueFunction(function=_launch_hand)])

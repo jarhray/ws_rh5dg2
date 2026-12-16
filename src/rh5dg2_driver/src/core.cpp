@@ -154,10 +154,20 @@ void SerialDevice::disconnect() noexcept {
   close_locked();
 }
 
-std::vector<int16_t> SerialDevice::read_register(uint16_t address, size_t count) {
+void SerialDevice::set_single_register_reads(bool single) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  config_.single_register_reads = single;
+}
+
+bool SerialDevice::single_register_reads() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return config_.single_register_reads;
+}
+
+std::vector<int16_t> SerialDevice::read_register(uint16_t address, size_t count, ReadMode mode) {
   std::lock_guard<std::mutex> lock(mutex_);
   validate_span(address, count, 126);
-  const auto payload = read_bytes(address, count);
+  const auto payload = read_bytes(address, count, mode);
   std::vector<int16_t> words;
   words.reserve(count);
   for (size_t i = 0; i < count; ++i) {
@@ -185,7 +195,9 @@ void SerialDevice::write_register(uint16_t address, const std::vector<int16_t>& 
       // A device-specific ACK byte is not a documented success code. Require
       // independently read, complete setpoint equality before returning success.
       // Never retry the write, including after a missing ACK or failed readback.
-      const auto actual = read_bytes(address, values.size(), true);
+      // The readback uses the active read mode: block filler (0xAAAA/zeros)
+      // cannot equal in-range targets, so it fails closed as a mismatch.
+      const auto actual = read_bytes(address, values.size());
       if (actual != payload)
         throw std::runtime_error("Angle target readback mismatch after configured ACK=" +
             std::to_string(angle_ack) + "; address=" + std::to_string(address) +
@@ -194,8 +206,8 @@ void SerialDevice::write_register(uint16_t address, const std::vector<int16_t>& 
     }
     if (address == 1108 && values.size() == 13 && config_.speed_write_ack != 1) {
       // The observed 0x20 reply alone does not prove success. Verify every
-      // speed register with separate reads; never retry an uncertain write.
-      const auto actual = read_bytes(address, values.size(), true);
+      // speed register; never retry an uncertain write.
+      const auto actual = read_bytes(address, values.size());
       if (actual != payload)
         throw std::runtime_error("Speed target readback mismatch after configured ACK=" +
             std::to_string(config_.speed_write_ack) + "; address=" + std::to_string(address) +
@@ -207,7 +219,7 @@ void SerialDevice::write_register(uint16_t address, const std::vector<int16_t>& 
       // The observed firmware retains this flag. A configured reply alone
       // cannot establish that the stop register was set. Never reset the
       // flag implicitly or retry the write; physical stop/resume is separate.
-      const auto actual = read_bytes(address, 1, true);
+      const auto actual = read_bytes(address, 1);
       if (actual != payload)
         throw std::runtime_error("Stop register readback mismatch after configured ACK=" +
             std::to_string(config_.stop_write_ack) + "; expected=[" + hex_bytes(payload) + "]; readback=[" +
@@ -221,15 +233,36 @@ TouchData SerialDevice::read_touch() {
   return decode_touch(read_bytes(3000, 34));
 }
 
-Bytes SerialDevice::read_bytes(uint16_t address, size_t words, bool force_single) {
-  if (!config_.single_register_reads && !force_single) return transact(0x11, address, {}, words * 2);
-  // Some deployed firmware/adapter combinations reply with checksummed
-  // 0xAAAA filler after the first word of block reads. Read each address
-  // explicitly; never retry or silently switch modes after a failure.
-  // A whole sample has an additional deadline to bound callback latency.
+Bytes SerialDevice::read_bytes(uint16_t address, size_t words, ReadMode mode) {
+  const bool single = mode == ReadMode::single ||
+      (mode == ReadMode::configured && config_.single_register_reads);
   const auto deadline = Clock::now() + std::max(timeout_, std::chrono::milliseconds(500));
   Bytes result;
   result.reserve(words * 2);
+  if (!single) {
+    // Measured on the RH5DG2 right hand, 2026-12-16: a block read is correct
+    // only for an EVEN word count of at most 32 (or exactly one word). Odd
+    // counts >= 5 return a stale last word; 13 words can return only the first
+    // word followed by 0xAAAA/zeros; > 32 words corrupt the tail. Stale words
+    // look plausible, so such requests are never sent: 13 = 12 + 1, 34 = 32 + 2.
+    for (size_t done = 0; done < words;) {
+      const size_t remaining = words - done;
+      const size_t chunk = remaining == 1 ? 1 : std::min(remaining, kMaxBlockWords) & ~size_t{1};
+      const auto part = transact(0x11, static_cast<uint16_t>(address + done), {}, chunk * 2, deadline);
+      // 2026-10-13 link: first word real, then checksummed 0xAAAA + zeros.
+      // Only multi-word chunks can show it; >= 4 words makes it unambiguous.
+      if (chunk >= 4 && little_word(part, 2) == 0xAAAA &&
+          std::all_of(part.begin() + 4, part.end(), [](uint8_t byte) { return byte == 0; }))
+        throw BlockReadFiller("Block read filler (0xAAAA then zeros) at register " +
+                              std::to_string(address + done + 1) + ", " + std::to_string(chunk) + " words");
+      result.insert(result.end(), part.begin(), part.end());
+      done += chunk;
+    }
+    return result;  // Publish no partial sample if one of the reads failed.
+  }
+  // Per-register mode: one transaction per address; never retry after a
+  // failure. Mode selection is the caller's. A whole sample has an additional
+  // deadline to bound callback latency.
   for (size_t index = 0; index < words; ++index) {
     const auto part = transact(0x11, static_cast<uint16_t>(address + index), {}, 2, deadline);
     result.insert(result.end(), part.begin(), part.end());
